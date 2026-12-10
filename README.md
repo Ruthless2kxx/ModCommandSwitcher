@@ -22,4 +22,8 @@ Groups are manual because Penumbra's public API does not expose its internal con
 
 The build stages the plugin DLL, manifest, dependency manifest, and required runtime dependencies into `DevPlugin`.
 
+## Install from the custom plugin repository
+
+Add `https://raw.githubusercontent.com/Ruthless2kxx/ModCommandSwitcher/main/repo.json` to Dalamud's custom plugin repositories in `/xlsettings`, then find **Mod Command Switcher** in `/xlplugins` and install it. The repository is community-maintained and is not part of Dalamud's official plugin repository.
+
 The switch behavior is adapted from Penumbra's custom mod command service. This derived project is distributed under the GNU Affero General Public License v3.0; see `LICENSE`. Penumbra.Api is used only through its public IPC subscribers.
