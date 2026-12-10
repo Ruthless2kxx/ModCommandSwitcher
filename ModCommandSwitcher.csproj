@@ -1,0 +1,27 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <AssemblyName>ModCommandSwitcher</AssemblyName>
+    <Version>0.1.9</Version>
+    <AssemblyVersion>0.1.9</AssemblyVersion>
+    <FileVersion>0.1.9</FileVersion>
+    <Authors>Kyle</Authors>
+    <Description>Switch Penumbra mod states with user-defined commands.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Penumbra.Api" Version="5.20.0" />
+    <None Include="ModCommandSwitcher.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="StageDevPluginFiles" AfterTargets="Build">
+    <MakeDir Directories="$(ProjectDir)DevPlugin" />
+    <ItemGroup>
+      <_DevPluginFiles Include="$(TargetPath)" />
+      <_DevPluginFiles Include="$(TargetDir)$(AssemblyName).json" />
+      <_DevPluginFiles Include="$(TargetDir)$(AssemblyName).deps.json" />
+      <_DevPluginFiles Include="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.Extension)' == '.dll'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_DevPluginFiles)" DestinationFolder="$(ProjectDir)DevPlugin" SkipUnchangedFiles="true" />
+  </Target>
+</Project>
