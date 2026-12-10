@@ -18,7 +18,6 @@ namespace ModCommandSwitcher;
 public sealed unsafe class Plugin : IDalamudPlugin
 {
     private const string WindowCommand = "/modswitch";
-    private const string TemporarySource = "Mod Command Switcher";
     private const int TemporaryKey = unchecked((int)0xD4C533A1);
     private static readonly TimeSpan StatusRefreshInterval = TimeSpan.FromSeconds(2);
     private static readonly string[] EffectCategories =
@@ -51,16 +50,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly GetCollectionForObject getCollectionForObject;
     private readonly GetCurrentModSettingsWithTemp getModSettings;
     private readonly QueryTemporaryModSettings queryTemporarySettings;
-    private readonly SetTemporaryModSettings setTemporarySettings;
-    private readonly RemoveTemporaryModSettings removeTemporarySettings;
     private readonly RemoveAllTemporaryModSettings removeAllTemporarySettings;
+    private readonly TrySetMod setMod;
+    private readonly TryInheritMod inheritMod;
+    private readonly TrySetModPriority setModPriority;
+    private readonly TrySetModSettings setModSettings;
     private readonly RedrawObject redrawObject;
     private readonly IDisposable redrawnSubscriber;
 
     private readonly Dictionary<SwitchMember, string> commandIssues = new();
     private readonly Dictionary<string, SwitchMember> registeredCommands = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<SwitchGroup, string> activeEffectTabByGroup = new();
-    private readonly HashSet<Guid> touchedCollections = [];
     private readonly HashSet<Guid> restoredSelectionsForCollections = [];
     private List<InstalledMod> installedMods = [];
     private List<EffectOption> availableEffects = [];
@@ -168,9 +168,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.getCollectionForObject = new GetCollectionForObject(pluginInterface);
         this.getModSettings = new GetCurrentModSettingsWithTemp(pluginInterface);
         this.queryTemporarySettings = new QueryTemporaryModSettings(pluginInterface);
-        this.setTemporarySettings = new SetTemporaryModSettings(pluginInterface);
-        this.removeTemporarySettings = new RemoveTemporaryModSettings(pluginInterface);
         this.removeAllTemporarySettings = new RemoveAllTemporaryModSettings(pluginInterface);
+        this.setMod = new TrySetMod(pluginInterface);
+        this.inheritMod = new TryInheritMod(pluginInterface);
+        this.setModPriority = new TrySetModPriority(pluginInterface);
+        this.setModSettings = new TrySetModSettings(pluginInterface);
         this.redrawObject = new RedrawObject(pluginInterface);
         this.redrawnSubscriber = GameObjectRedrawn.Subscriber(pluginInterface, this.OnGameObjectRedrawn);
 
@@ -499,7 +501,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            this.touchedCollections.Add(collection.EffectiveCollection.Id);
             if (!this.ApplyGroupSelection(group, target, collection.EffectiveCollection.Id, out var changed, out var error))
             {
                 this.SetAction(error, warning: true);
@@ -543,14 +544,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var applied = new List<SwitchState>();
         foreach (var state in states)
         {
+            if (NeedsApplication(state))
+                applied.Add(state);
+
             if (!ApplySwitchState(this, collectionId, state, out error))
             {
                 RollBackAppliedStates(this, collectionId, applied);
                 return false;
             }
-
-            if (NeedsApplication(state))
-                applied.Add(state);
         }
 
         return true;
@@ -572,7 +573,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (selected is null)
                 continue;
 
-            this.touchedCollections.Add(collectionId);
             try
             {
                 if (!this.ApplyGroupSelection(group, selected, collectionId, out var changed, out var error))
@@ -627,22 +627,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return false;
         }
 
-        if (existingTemporary is not null && !string.Equals(temporarySource, TemporarySource, StringComparison.Ordinal))
+        if (existingTemporary is not null)
         {
-            error = $"{member.ModName} has temporary settings from {temporarySource}; this group was left unchanged.";
-            return false;
-        }
-
-        var (baseError, baseValue) = this.getModSettings.Invoke(
-            collectionId,
-            member.ModDirectory,
-            member.ModName,
-            ignoreInheritance: false,
-            ignoreTemporary: true,
-            key: TemporaryKey);
-        if (baseError != PenumbraApiEc.Success)
-        {
-            error = $"Could not read saved settings for {member.ModName}: {baseError}.";
+            error = $"{member.ModName} has temporary settings from {temporarySource}; remove that override before switching its saved enabled state.";
             return false;
         }
 
@@ -651,11 +638,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             member.ModDirectory,
             member.ModName,
             ignoreInheritance: false,
-            ignoreTemporary: false,
+            ignoreTemporary: true,
             key: TemporaryKey);
         if (currentError != PenumbraApiEc.Success)
         {
-            error = $"Could not read current settings for {member.ModName}: {currentError}.";
+            error = $"Could not read saved settings for {member.ModName}: {currentError}.";
             return false;
         }
 
@@ -664,41 +651,22 @@ public sealed unsafe class Plugin : IDalamudPlugin
         // Such a mod is effectively disabled with default options until it is
         // configured. Treat that as a valid baseline so one untouched mod does
         // not abort every switch in its group.
-        var baseSettings = baseValue ?? (false, 0, new Dictionary<string, List<string>>(), false, false);
-        var currentSettings = currentValue ??
-            (baseSettings.Item1, baseSettings.Item2, CloneSettings(baseSettings.Item3), baseSettings.Item4, baseSettings.Item5);
+        var currentSettings = currentValue ?? (false, 0, new Dictionary<string, List<string>>(), false, false);
         state = new SwitchState(
             member,
             desiredEnabled,
-            baseSettings.Item1,
-            baseSettings.Item2,
-            CloneSettings(baseSettings.Item3),
             currentSettings.Item1,
             currentSettings.Item2,
             CloneSettings(currentSettings.Item3),
-            existingTemporary,
-            temporarySource);
+            currentSettings.Item4);
         return true;
     }
 
     private static bool WillChangeAppearance(SwitchState state)
-        => state.CurrentEnabled != state.DesiredEnabled
-        || state.CurrentPriority != state.BasePriority
-        || !SettingsEqual(state.CurrentSettings, state.BaseSettings);
+        => state.CurrentEnabled != state.DesiredEnabled;
 
     private static bool NeedsApplication(SwitchState state)
-    {
-        if (state.BaseEnabled == state.DesiredEnabled)
-            return state.ExistingTemporary is not null;
-
-        if (state.ExistingTemporary is not { } temporary)
-            return true;
-
-        return temporary.ForceInherit
-            || temporary.Enabled != state.DesiredEnabled
-            || temporary.Priority != state.BasePriority
-            || !SettingsEqual(temporary.Settings, state.BaseSettings);
-    }
+        => state.CurrentEnabled != state.DesiredEnabled;
 
     private static bool ApplySwitchState(Plugin plugin, Guid collectionId, SwitchState state, out string error)
     {
@@ -706,36 +674,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (!NeedsApplication(state))
             return true;
 
-        if (state.BaseEnabled == state.DesiredEnabled)
-        {
-            var result = plugin.removeTemporarySettings.Invoke(
-            collectionId,
-            state.Member.ModDirectory,
-                TemporaryKey,
-                state.Member.ModName);
-            if (result is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged)
-                return true;
-
-            error = $"Could not restore saved settings for {state.Member.ModName}: {result}.";
-            return false;
-        }
-
-        var options = ToReadOnlySettings(state.BaseSettings);
-        var setResult = plugin.setTemporarySettings.Invoke(
-            collectionId,
-            state.Member.ModDirectory,
-            inherit: false,
-            enabled: state.DesiredEnabled,
-            priority: state.BasePriority,
-            settings: options,
-            source: TemporarySource,
-            key: TemporaryKey,
-            modName: state.Member.ModName);
-        if (setResult == PenumbraApiEc.Success)
-            return true;
-
-        error = $"Could not switch {state.Member.ModName}: {setResult}.";
-        return false;
+        return SetEnabledState(plugin, collectionId, state, state.DesiredEnabled, out error);
     }
 
     private static void RollBackAppliedStates(Plugin plugin, Guid collectionId, IEnumerable<SwitchState> applied)
@@ -744,33 +683,70 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             try
             {
-                if (state.ExistingTemporary is { } temporary)
-                {
-                    plugin.setTemporarySettings.Invoke(
-                        collectionId,
-                        state.Member.ModDirectory,
-                        temporary.ForceInherit,
-                        temporary.Enabled,
-                        temporary.Priority,
-                        ToReadOnlySettings(temporary.Settings),
-                        state.ExistingTemporarySource,
-                        TemporaryKey,
-                        state.Member.ModName);
-                }
-                else
-                {
-                    plugin.removeTemporarySettings.Invoke(
-                        collectionId,
-                        state.Member.ModDirectory,
-                        TemporaryKey,
-                        state.Member.ModName);
-                }
+                if (!SetEnabledState(plugin, collectionId, state, state.CurrentEnabled, out var error))
+                    plugin.log.Warning("Could not roll back the enabled state for {ModName}: {Error}.", state.Member.ModName, error);
             }
             catch (Exception ex)
             {
-                plugin.log.Warning(ex, "Could not roll back temporary settings for {ModName}.", state.Member.ModName);
+                plugin.log.Warning(ex, "Could not roll back the enabled state for {ModName}.", state.Member.ModName);
             }
         }
+    }
+
+    private static bool SetEnabledState(Plugin plugin, Guid collectionId, SwitchState state, bool enabled, out string error)
+    {
+        error = string.Empty;
+        var result = plugin.setMod.Invoke(collectionId, state.Member.ModDirectory, enabled, state.Member.ModName);
+        if (result == PenumbraApiEc.Success)
+            return true;
+
+        if (result != PenumbraApiEc.NothingChanged)
+        {
+            error = $"Could not switch {state.Member.ModName}: {result}.";
+            return false;
+        }
+
+        // Penumbra's enabled-state API reports NothingChanged when the requested
+        // state matches the inherited value, even if this collection overrides
+        // it. Inherit that one flag, then put this mod's own priority/options
+        // back so switching never resets the user's selections.
+        var inheritResult = plugin.inheritMod.Invoke(collectionId, state.Member.ModDirectory, true, state.Member.ModName);
+        if (inheritResult is not PenumbraApiEc.Success and not PenumbraApiEc.NothingChanged)
+        {
+            error = $"Could not apply the inherited enabled state for {state.Member.ModName}: {inheritResult}.";
+            return false;
+        }
+
+        if (state.CurrentInherited)
+            return true;
+
+        var priorityResult = plugin.setModPriority.Invoke(
+            collectionId,
+            state.Member.ModDirectory,
+            state.CurrentPriority,
+            state.Member.ModName);
+        if (priorityResult is not PenumbraApiEc.Success and not PenumbraApiEc.NothingChanged)
+        {
+            error = $"Could not preserve {state.Member.ModName}'s priority: {priorityResult}.";
+            return false;
+        }
+
+        foreach (var (groupName, optionNames) in state.CurrentSettings)
+        {
+            var optionResult = plugin.setModSettings.Invoke(
+                collectionId,
+                state.Member.ModDirectory,
+                groupName,
+                optionNames,
+                state.Member.ModName);
+            if (optionResult is not PenumbraApiEc.Success and not PenumbraApiEc.NothingChanged)
+            {
+                error = $"Could not preserve the {groupName} option for {state.Member.ModName}: {optionResult}.";
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void RunGameCommandAfterSwitch(string command, Dalamud.Game.ClientState.Objects.Types.IGameObject player, bool redrawNeeded)
@@ -856,7 +832,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void ClearOwnedTemporarySettings()
     {
-        var collectionIds = this.touchedCollections.ToHashSet();
+        var collectionIds = new HashSet<Guid>();
         try
         {
             collectionIds.UnionWith(this.getCollections.Invoke().Keys);
@@ -892,76 +868,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
         }
 
-        this.touchedCollections.Clear();
-    }
-
-    private bool RemoveTemporarySettingsForMembers(IEnumerable<SwitchMember> members, IEnumerable<SwitchGroup> groups,
-        string actionDescription)
-    {
-        var collectionIds = this.touchedCollections.ToHashSet();
-        foreach (var group in groups)
-        {
-            if (group.LastSelectedCollectionId is { } collectionId)
-                collectionIds.Add(collectionId);
-        }
-
-        Dalamud.Game.ClientState.Objects.Types.IGameObject? player = null;
-        Guid? activeCollectionId = null;
-        if (this.clientState.IsLoggedIn && this.objectTable.LocalPlayer is { } localPlayer)
-        {
-            player = localPlayer;
-            try
-            {
-                var current = this.getCollectionForObject.Invoke(localPlayer.ObjectIndex);
-                if (current.ObjectValid)
-                {
-                    activeCollectionId = current.EffectiveCollection.Id;
-                    collectionIds.Add(current.EffectiveCollection.Id);
-                }
-            }
-            catch (Exception ex)
-            {
-                this.log.Warning(ex, "Could not resolve the active collection while removing temporary mod settings.");
-            }
-        }
-
-        var succeeded = true;
-        var redrawCurrentCharacter = false;
-        foreach (var member in members
-                     .GroupBy(member => member.ModDirectory, StringComparer.OrdinalIgnoreCase)
-                     .Select(entries => entries.First()))
-        {
-            foreach (var collectionId in collectionIds)
-            {
-                try
-                {
-                    var result = this.removeTemporarySettings.Invoke(
-                        collectionId,
-                        member.ModDirectory,
-                        key: TemporaryKey,
-                        modName: member.ModName);
-                    if (result == PenumbraApiEc.Success)
-                        redrawCurrentCharacter |= activeCollectionId == collectionId;
-                    else if (result != PenumbraApiEc.NothingChanged)
-                    {
-                        succeeded = false;
-                        this.log.Warning("Could not clear temporary settings for {ModName} while {ActionDescription}: {ErrorCode}.",
-                            member.ModName, actionDescription, result);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    succeeded = false;
-                    this.log.Warning(ex, "Could not clear temporary settings for {ModName} while {ActionDescription}.",
-                        member.ModName, actionDescription);
-                }
-            }
-        }
-
-        if (redrawCurrentCharacter && player is not null)
-            this.RequestRedraw(player);
-
-        return succeeded;
     }
 
     private void DrawUi()
@@ -1562,15 +1468,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
 
         var group = this.configuration.Groups[groupIndex];
-        var otherGroups = this.configuration.Groups.Where((_, index) => index != groupIndex).ToArray();
-        var modsToRestore = group.Members
-            .GroupBy(member => member.ModDirectory, StringComparer.OrdinalIgnoreCase)
-            .Select(entries => entries.First())
-            .Where(member => !otherGroups.Any(other => other.Members.Any(candidate =>
-                string.Equals(candidate.ModDirectory, member.ModDirectory, StringComparison.OrdinalIgnoreCase))))
-            .ToArray();
-        var cleanupSucceeded = this.RemoveTemporarySettingsForMembers(modsToRestore, [group], $"deleting group {group.Name}");
-
         this.activeEffectTabByGroup.Remove(group);
         this.configuration.Groups.RemoveAt(groupIndex);
         if (this.configuration.Groups.Count == 0)
@@ -1582,9 +1479,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         this.SaveConfiguration();
         this.RebuildCommandHandlers();
-        this.lastAction = cleanupSucceeded
-            ? $"Deleted switch group {group.Name}."
-            : $"Deleted switch group {group.Name}, but Penumbra could not clear some temporary settings. Check the plugin log.";
+        this.lastAction = $"Deleted switch group {group.Name}.";
     }
 
     private void DrawSelectedContent()
@@ -1680,13 +1575,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             ImGui.SameLine();
             if (ImGui.Button("Remove mod"))
             {
-                var stillManagedByAnotherMember = this.configuration.Groups
-                    .SelectMany(candidateGroup => candidateGroup.Members)
-                    .Any(candidate => !ReferenceEquals(candidate, member)
-                        && string.Equals(candidate.ModDirectory, member.ModDirectory, StringComparison.OrdinalIgnoreCase));
-                var cleanupSucceeded = stillManagedByAnotherMember
-                    || this.RemoveTemporarySettingsForMembers([member], [group], $"removing it from {group.Name}");
-
                 var remainsInGroup = group.Members.Any(candidate => !ReferenceEquals(candidate, member)
                     && string.Equals(candidate.ModDirectory, member.ModDirectory, StringComparison.OrdinalIgnoreCase));
                 if (!remainsInGroup
@@ -1699,9 +1587,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 group.Members.Remove(member);
                 this.SaveConfiguration();
                 this.RebuildCommandHandlers();
-                this.lastAction = cleanupSucceeded
-                    ? $"Removed {member.ModName} from {group.Name}."
-                    : $"Removed {member.ModName} from {group.Name}, but Penumbra could not clear its temporary settings. Check the plugin log.";
+                this.lastAction = $"Removed {member.ModName} from {group.Name}.";
             }
 
             ImGui.PopID();
@@ -1955,24 +1841,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private static Dictionary<string, List<string>> CloneSettings(Dictionary<string, List<string>> settings)
         => settings.ToDictionary(entry => entry.Key, entry => entry.Value.ToList(), StringComparer.Ordinal);
 
-    private static Dictionary<string, IReadOnlyList<string>> ToReadOnlySettings(Dictionary<string, List<string>> settings)
-        => settings.ToDictionary(entry => entry.Key, entry => (IReadOnlyList<string>)entry.Value.ToArray(), StringComparer.Ordinal);
-
-    private static bool SettingsEqual(Dictionary<string, List<string>> left, Dictionary<string, List<string>> right)
-    {
-        if (left.Count != right.Count)
-            return false;
-
-        foreach (var (group, options) in left)
-        {
-            if (!right.TryGetValue(group, out var otherOptions)
-                || !options.SequenceEqual(otherOptions, StringComparer.Ordinal))
-                return false;
-        }
-
-        return true;
-    }
-
     private sealed record InstalledMod(string Directory, string Name, List<ChangedEffect> Effects);
 
     private sealed record ChangedEffect(string Key, string Category);
@@ -1982,12 +1850,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private sealed record SwitchState(
         SwitchMember Member,
         bool DesiredEnabled,
-        bool BaseEnabled,
-        int BasePriority,
-        Dictionary<string, List<string>> BaseSettings,
         bool CurrentEnabled,
         int CurrentPriority,
         Dictionary<string, List<string>> CurrentSettings,
-        (bool ForceInherit, bool Enabled, int Priority, Dictionary<string, List<string>> Settings)? ExistingTemporary,
-        string ExistingTemporarySource);
+        bool CurrentInherited);
 }

@@ -3,6 +3,6 @@
   "Author": "Kyle",
   "Name": "Mod Command Switcher",
   "Punchline": "Switch Penumbra mod variants with your own commands.",
-  "Description": "Define groups of mutually exclusive Penumbra mods and give each mod a command. Commands temporarily enable the chosen mod and disable the other mods in its group.",
+  "Description": "Define groups of Penumbra mods and give each mod a command. Commands save enabled-state changes in the character's current collection while preserving option selections and priorities.",
   "Tags": ["penumbra", "mods", "commands", "switch"]
 }
