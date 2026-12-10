@@ -1,16 +1,16 @@
 [
   {
-    "Author": "Kyle",
+    "Author": "Ruthless2kxx",
     "Name": "Mod Command Switcher",
     "InternalName": "ModCommandSwitcher",
-    "AssemblyVersion": "0.1.13.0",
+    "AssemblyVersion": "0.1.14.0",
     "Description": "Define groups of Penumbra mods and give each mod a command. Commands save enabled-state changes in the character's current collection while preserving option selections and priorities.",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "Punchline": "Switch Penumbra mod variants with your own commands.",
     "RepoUrl": "https://github.com/Ruthless2kxx/ModCommandSwitcher",
-    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.13/ModCommandSwitcher-Dev-0.1.13.zip",
-    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.13/ModCommandSwitcher-Dev-0.1.13.zip",
-    "LastUpdate": "1796939944"
+    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.14/ModCommandSwitcher-Dev-0.1.14.zip",
+    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.14/ModCommandSwitcher-Dev-0.1.14.zip",
+    "LastUpdate": "1796940192"
   }
 ]

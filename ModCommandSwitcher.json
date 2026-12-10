@@ -1,6 +1,6 @@
 {
   "InternalName": "ModCommandSwitcher",
-  "Author": "Kyle",
+  "Author": "Ruthless2kxx",
   "Name": "Mod Command Switcher",
   "Punchline": "Switch Penumbra mod variants with your own commands.",
   "Description": "Define groups of Penumbra mods and give each mod a command. Commands save enabled-state changes in the character's current collection while preserving option selections and priorities.",
