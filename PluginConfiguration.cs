@@ -6,7 +6,7 @@ namespace ModCommandSwitcher;
 
 public sealed class PluginConfiguration : IPluginConfiguration
 {
-    public int Version { get; set; } = 6;
+    public int Version { get; set; } = 8;
 
     public List<string> Folders { get; set; } = [];
 
@@ -21,9 +21,7 @@ public sealed class SwitchGroup
 
     public string GameCommand { get; set; } = string.Empty;
 
-    public string EffectCategory { get; set; } = string.Empty;
-
-    public string EffectKey { get; set; } = string.Empty;
+    public bool EnableVanillaFallbackCommand { get; set; }
 
     public Guid? LastSelectedCollectionId { get; set; }
 

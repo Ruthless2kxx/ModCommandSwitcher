@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Dalamud.Hooking;
 using Dalamud.Game.Command;
 using Dalamud.Interface;
 using Dalamud.Plugin;
@@ -10,6 +11,7 @@ using Dalamud.Bindings.ImGui;
 using FFXIVClientStructs.FFXIV.Client.System.String;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Shell;
+using FFXIVClientStructs.FFXIV.Component.Shell;
 using Penumbra.Api.Enums;
 using Penumbra.Api.IpcSubscribers;
 
@@ -20,23 +22,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private const string WindowCommand = "/modswitch";
     private const int TemporaryKey = unchecked((int)0xD4C533A1);
     private static readonly TimeSpan StatusRefreshInterval = TimeSpan.FromSeconds(2);
-    private static readonly string[] EffectCategories =
-    [
-        "All",
-        "Gear",
-        "Emotes",
-        "Mounts",
-        "Companions",
-        "Character",
-        "Actions",
-        "Models & NPCs",
-        "World & Housing",
-        "Effects & UI",
-        "Other",
-    ];
-
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly ICommandManager commandManager;
+    private readonly IGameInteropProvider gameInteropProvider;
     private readonly IFramework framework;
     private readonly IClientState clientState;
     private readonly IObjectTable objectTable;
@@ -57,16 +45,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly TrySetModSettings setModSettings;
     private readonly RedrawObject redrawObject;
     private readonly IDisposable redrawnSubscriber;
+    private Hook<ShellCommandModule.Delegates.ExecuteCommandInner>? nativeCommandHook;
 
     private readonly Dictionary<SwitchMember, string> commandIssues = new();
     private readonly Dictionary<string, SwitchMember> registeredCommands = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<SwitchGroup, string> activeEffectTabByGroup = new();
+    private readonly Dictionary<string, SwitchGroup> nativeGroupOffCommands = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<SwitchGroup, string> groupCommandIssues = new();
     private readonly HashSet<Guid> restoredSelectionsForCollections = [];
     private List<InstalledMod> installedMods = [];
-    private List<EffectOption> availableEffects = [];
     private string groupFilter = string.Empty;
     private string modSearch = string.Empty;
-    private string effectSearch = string.Empty;
     private string selectedModDirectory = string.Empty;
     private string activeCollectionName = "Not logged in";
     private string apiStatus = "Checking Penumbra...";
@@ -86,6 +74,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private int selectedGroupIndex = -1;
     private int renameGroupIndex = -1;
     private bool uiVisible;
+    private bool bypassNativeCommandHook;
     private bool windowCommandRegistered;
     private bool disposed;
     private bool renamePopupRequested;
@@ -93,6 +82,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     public Plugin(
         IDalamudPluginInterface pluginInterface,
         ICommandManager commandManager,
+        IGameInteropProvider gameInteropProvider,
         IFramework framework,
         IClientState clientState,
         IObjectTable objectTable,
@@ -100,6 +90,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         this.pluginInterface = pluginInterface;
         this.commandManager = commandManager;
+        this.gameInteropProvider = gameInteropProvider;
         this.framework = framework;
         this.clientState = clientState;
         this.objectTable = objectTable;
@@ -113,13 +104,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             .Select(folder => folder.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        var migratedConfiguration = this.configuration.Version < 6;
+        var migratedConfiguration = this.configuration.Version < 8;
         foreach (var group in this.configuration.Groups)
         {
             group.Members ??= [];
             group.GameCommand ??= string.Empty;
-            group.EffectCategory ??= string.Empty;
-            group.EffectKey ??= string.Empty;
             if (this.configuration.Version < 4)
             {
                 var legacyGameCommands = group.Members
@@ -158,7 +147,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         this.configuration.Folders = folders;
-        this.configuration.Version = 6;
+        this.configuration.Version = 8;
         if (migratedConfiguration)
             this.pluginInterface.SavePluginConfig(this.configuration);
 
@@ -225,6 +214,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         foreach (var command in this.registeredCommands.Keys.ToArray())
             this.commandManager.RemoveHandler(command);
         this.registeredCommands.Clear();
+        this.nativeCommandHook?.Dispose();
+        this.nativeCommandHook = null;
+        this.nativeGroupOffCommands.Clear();
         if (this.windowCommandRegistered)
             this.commandManager.RemoveHandler(WindowCommand);
 
@@ -266,9 +258,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 foreach (var entry in this.getChangedItems.Invoke())
                 {
                     effectsByDirectory[entry.ModDirectory] = entry.ChangedItems
-                        .Select(changedItem => new ChangedEffect(
-                            changedItem.Key,
-                            CategorizeEffect(changedItem.Key, changedItem.Value)))
+                        .Select(changedItem => new ChangedEffect(changedItem.Key))
                         .ToList();
                 }
             }
@@ -286,33 +276,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 .OrderBy(mod => mod.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(mod => mod.Directory, StringComparer.OrdinalIgnoreCase)
                 .ToList();
-            this.availableEffects = this.installedMods
-                .SelectMany(mod => mod.Effects.Select(effect => (mod.Directory, Effect: effect)))
-                .GroupBy(entry => entry.Effect.Key, StringComparer.OrdinalIgnoreCase)
-                .Select(entries =>
-                {
-                    var first = entries.First().Effect;
-                    var category = entries
-                        .GroupBy(entry => entry.Effect.Category, StringComparer.OrdinalIgnoreCase)
-                        .Select(categoryEntries => new
-                        {
-                            Name = categoryEntries.Key,
-                            ModCount = categoryEntries.Select(entry => entry.Directory).Distinct(StringComparer.OrdinalIgnoreCase).Count(),
-                        })
-                        .OrderByDescending(entry => entry.ModCount)
-                        .ThenBy(entry => Array.IndexOf(EffectCategories, entry.Name))
-                        .First().Name;
-                    return new EffectOption(
-                        category,
-                        first.Key,
-                        entries.Select(entry => entry.Directory).Distinct(StringComparer.OrdinalIgnoreCase).Count());
-                })
-                .OrderBy(effect => Array.IndexOf(EffectCategories, effect.Category))
-                .ThenBy(effect => effect.Key, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var affectedItemCount = this.installedMods
+                .SelectMany(mod => mod.Effects.Select(effect => effect.Key))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Count();
 
             this.apiStatus = effectDataAvailable
-                ? $"Connected; {this.installedMods.Count.ToString(CultureInfo.InvariantCulture)} installed mods; {this.availableEffects.Count.ToString(CultureInfo.InvariantCulture)} affected items"
+                ? $"Connected; {this.installedMods.Count.ToString(CultureInfo.InvariantCulture)} installed mods; {affectedItemCount.ToString(CultureInfo.InvariantCulture)} affected items"
                 : $"Connected; {this.installedMods.Count.ToString(CultureInfo.InvariantCulture)} installed mods; changed-item data unavailable";
         }
         catch (Exception ex)
@@ -320,67 +290,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.apiStatus = "Penumbra API unavailable";
             this.log.Warning(ex, "Could not read the installed mod list from Penumbra.");
         }
-    }
-
-    private static string CategorizeEffect(string key, object? value)
-    {
-        if (key.StartsWith("Emote:", StringComparison.OrdinalIgnoreCase))
-            return "Emotes";
-
-        if (key.StartsWith("Action:", StringComparison.OrdinalIgnoreCase))
-            return "Actions";
-
-        if (key.Contains("(Mount)", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("(Accessory)", StringComparison.OrdinalIgnoreCase))
-            return "Mounts";
-
-        if (key.Contains("(Companion)", StringComparison.OrdinalIgnoreCase))
-            return "Companions";
-
-        if (key.StartsWith("Equipment Decal", StringComparison.OrdinalIgnoreCase)
-            || key.StartsWith("All Hats for", StringComparison.OrdinalIgnoreCase)
-            || IsEquipmentEffect(value))
-            return "Gear";
-
-        if (key.StartsWith("Customization:", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("All Eyes", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("Au Ra Horns", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("Viera Ears", StringComparison.OrdinalIgnoreCase))
-            return "Character";
-
-        if (key.Contains("Battle NPC", StringComparison.OrdinalIgnoreCase)
-            || key.Contains("Event NPC", StringComparison.OrdinalIgnoreCase)
-            || value?.GetType().Name == "ModelChara")
-            return "Models & NPCs";
-
-        if (key.Equals("Housing", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("Map", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("World", StringComparison.OrdinalIgnoreCase))
-            return "World & Housing";
-
-        if (key.Equals("Animation", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("Sound", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("Shader", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("Interface", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("Font", StringComparison.OrdinalIgnoreCase)
-            || key.Equals("LoadingScreen", StringComparison.OrdinalIgnoreCase)
-            || key.StartsWith("Icon:", StringComparison.OrdinalIgnoreCase))
-            return "Effects & UI";
-
-        return "Other";
-    }
-
-    private static bool IsEquipmentEffect(object? value)
-    {
-        if (value is null)
-            return false;
-
-        var type = value.GetType();
-        if (type.Name.Contains("EquipItem", StringComparison.OrdinalIgnoreCase) || type.Name == "Item")
-            return true;
-
-        return type.IsGenericType
-            && type.GetGenericArguments().Any(argument => argument.Name is "Item" or "EquipItem");
     }
 
     private void RefreshRuntimeStatus()
@@ -417,7 +326,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.commandManager.RemoveHandler(command);
 
         this.registeredCommands.Clear();
+        this.nativeGroupOffCommands.Clear();
         this.commandIssues.Clear();
+        this.groupCommandIssues.Clear();
 
         var candidates = this.configuration.Groups
             .SelectMany(group => group.Members)
@@ -473,6 +384,76 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 this.log.Warning(ex, "Could not register switch command {Command} for {ModName}.", command, member.ModName);
             }
         }
+
+        var fallbackCandidates = this.configuration.Groups
+            .Where(group => group.EnableVanillaFallbackCommand)
+            .Select(group => (Group: group, GameCommand: NormalizeCommand(group.GameCommand)))
+            .ToArray();
+
+        var duplicateFallbackCommands = fallbackCandidates
+            .Where(candidate => IsValidCommand(candidate.GameCommand))
+            .GroupBy(candidate => candidate.GameCommand, StringComparer.OrdinalIgnoreCase)
+            .Where(commandGroup => commandGroup.Count() > 1)
+            .SelectMany(commandGroup => commandGroup)
+            .Select(candidate => candidate.Group)
+            .ToHashSet();
+
+        foreach (var (group, gameCommand) in fallbackCandidates)
+        {
+            if (!IsValidCommand(gameCommand))
+            {
+                this.groupCommandIssues[group] = "Enter one valid in-game command before enabling this option.";
+                continue;
+            }
+
+            if (duplicateFallbackCommands.Contains(group))
+            {
+                this.groupCommandIssues[group] = $"{gameCommand} is enabled for more than one group; only one group can handle it.";
+                continue;
+            }
+
+            if (this.registeredCommands.Keys.Any(existing => string.Equals(existing, gameCommand, StringComparison.OrdinalIgnoreCase))
+                || this.commandManager.Commands.Keys.Any(existing => string.Equals(existing, gameCommand, StringComparison.OrdinalIgnoreCase)))
+            {
+                this.groupCommandIssues[group] = $"{gameCommand} is already registered by ModSwitcher or another plugin.";
+                continue;
+            }
+
+            this.nativeGroupOffCommands.Add(gameCommand, group);
+        }
+
+        this.UpdateNativeCommandHook();
+    }
+
+    private void UpdateNativeCommandHook()
+    {
+        if (this.nativeGroupOffCommands.Count == 0)
+        {
+            this.nativeCommandHook?.Dispose();
+            this.nativeCommandHook = null;
+            return;
+        }
+
+        if (this.nativeCommandHook is not null)
+            return;
+
+        try
+        {
+            this.nativeCommandHook = this.gameInteropProvider.HookFromAddress<ShellCommandModule.Delegates.ExecuteCommandInner>(
+                (nint)ShellCommandModule.MemberFunctionPointers.ExecuteCommandInner,
+                this.OnExecuteCommandInner);
+            this.nativeCommandHook.Enable();
+            this.log.Information("Native command interception is active for {CommandCount} configured group command(s).", this.nativeGroupOffCommands.Count);
+        }
+        catch (Exception ex)
+        {
+            this.nativeCommandHook?.Dispose();
+            this.nativeCommandHook = null;
+            foreach (var group in this.nativeGroupOffCommands.Values)
+                this.groupCommandIssues[group] = $"Could not intercept its command: {ex.Message}";
+            this.nativeGroupOffCommands.Clear();
+            this.log.Warning(ex, "Could not hook the game's command dispatcher for group-off commands.");
+        }
     }
 
     private void Activate(SwitchMember target)
@@ -522,7 +503,95 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
+    private void OnExecuteCommandInner(ShellCommandModule* shell, Utf8String* command, UIModule* uiModule)
+    {
+        var hook = this.nativeCommandHook;
+        if (hook is null)
+            return;
+
+        if (this.bypassNativeCommandHook || command == null)
+        {
+            hook.Original(shell, command, uiModule);
+            return;
+        }
+
+        var invokedCommand = NormalizeCommand(command->ToString());
+        if (!this.nativeGroupOffCommands.TryGetValue(invokedCommand, out var group)
+            || !this.TryActivateNativeGroupOffCommand(group, invokedCommand))
+        {
+            hook.Original(shell, command, uiModule);
+        }
+    }
+
+    private bool TryActivateNativeGroupOffCommand(SwitchGroup group, string gameCommand)
+    {
+        this.log.Information("Native group-off command invoked for {GroupName}: {Command}.", group.Name, gameCommand);
+
+        if (!this.clientState.IsLoggedIn || this.objectTable.LocalPlayer is not { } player)
+        {
+            this.SetAction("Log in before changing this group's mods.", warning: true);
+            return false;
+        }
+
+        try
+        {
+            var collection = this.getCollectionForObject.Invoke(player.ObjectIndex);
+            if (!collection.ObjectValid)
+            {
+                this.SetAction("Penumbra could not resolve the active character collection.", warning: true);
+                return false;
+            }
+
+            if (!this.ApplyGroupDisabled(group, collection.EffectiveCollection.Id, out var changed, out var error))
+            {
+                this.SetAction(error, warning: true);
+                return false;
+            }
+
+            group.LastSelectedCollectionId = collection.EffectiveCollection.Id;
+            group.LastSelectedModDirectory = string.Empty;
+            this.restoredSelectionsForCollections.Add(collection.EffectiveCollection.Id);
+            this.SaveConfiguration();
+            this.activeCollectionName = collection.EffectiveCollection.Name;
+            this.SetAction($"Disabled mods in {group.Name}; running {gameCommand}.");
+            if (!changed)
+            {
+                this.ExecuteGameCommand(gameCommand);
+                return true;
+            }
+
+            this.pendingGameCommand = gameCommand;
+            this.pendingRedrawActor = player.Address;
+            if (!this.RequestRedraw(player))
+            {
+                this.pendingGameCommand = string.Empty;
+                this.pendingRedrawActor = 0;
+                this.lastAction += " Redraw failed; running the command anyway.";
+                this.ExecuteGameCommand(gameCommand);
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            this.SetAction($"Could not disable mods in {group.Name}: {ex.Message}", warning: true);
+            this.log.Warning(ex, "Mod Command Switcher could not disable group {GroupName}.", group.Name);
+            return false;
+        }
+    }
+
     private bool ApplyGroupSelection(SwitchGroup group, SwitchMember target, Guid collectionId, out bool changed, out string error)
+        => this.ApplyGroupStates(group, member => member == target, collectionId, out changed, out error);
+
+    private bool ApplyGroupDisabled(SwitchGroup group, Guid collectionId, out bool changed, out string error)
+        => this.ApplyGroupStates(group, static _ => false, collectionId, out changed, out error);
+
+    private bool ApplyGroupStates(
+        SwitchGroup group,
+        Func<SwitchMember, bool> desiredEnabled,
+        Guid collectionId,
+        out bool changed,
+        out string error)
     {
         changed = false;
         error = string.Empty;
@@ -534,7 +603,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var states = new List<SwitchState>(members.Length);
         foreach (var member in members)
         {
-            if (!this.TryReadSwitchState(collectionId, member, member == target, out var state, out error))
+            if (!this.TryReadSwitchState(collectionId, member, desiredEnabled(member), out var state, out error))
                 return false;
 
             states.Add(state);
@@ -821,7 +890,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
 
             using var gameCommand = new Utf8String(command);
-            shell->ExecuteCommandInner(&gameCommand, ui);
+            var previousBypassState = this.bypassNativeCommandHook;
+            this.bypassNativeCommandHook = true;
+            try
+            {
+                shell->ExecuteCommandInner(&gameCommand, ui);
+            }
+            finally
+            {
+                this.bypassNativeCommandHook = previousBypassState;
+            }
         }
         catch (Exception ex)
         {
@@ -880,6 +958,24 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (ImGui.Begin("Mod Command Switcher", ref open))
         {
             ImGui.TextDisabled($"Penumbra: {this.apiStatus}    Character collection: {this.activeCollectionName}");
+
+            const string description = "Switch mod variants with commands; optionally run an in-game command after each switch.";
+            var descriptionWidth = ImGui.CalcTextSize(description).X;
+            const string supportButtonLabel = "Support on Ko-fi";
+            var style = ImGui.GetStyle();
+            var supportButtonWidth = ImGui.CalcTextSize(supportButtonLabel).X + style.FramePadding.X * 2f;
+            var rightHeaderWidth = descriptionWidth + style.ItemSpacing.X + supportButtonWidth;
+            if (ImGui.GetContentRegionAvail().X >= rightHeaderWidth + style.ItemSpacing.X)
+                ImGui.SameLine();
+            else
+                ImGui.NewLine();
+
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - rightHeaderWidth);
+            ImGui.TextDisabled(description);
+            ImGui.SameLine();
+            if (ImGui.Button(supportButtonLabel))
+                Dalamud.Utility.Util.OpenLink("https://ko-fi.com/ruthless2kxx");
+
             if (ImGui.SmallButton("Re-register commands"))
             {
                 this.RebuildCommandHandlers();
@@ -887,7 +983,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
 
             ImGui.SameLine();
-            ImGui.TextDisabled($"{this.registeredCommands.Count} commands registered · {this.lastAction}");
+            ImGui.TextDisabled($"{this.registeredCommands.Count} switch commands registered · {this.lastAction}");
             ImGui.Separator();
 
             var available = ImGui.GetContentRegionAvail();
@@ -1468,7 +1564,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
 
         var group = this.configuration.Groups[groupIndex];
-        this.activeEffectTabByGroup.Remove(group);
         this.configuration.Groups.RemoveAt(groupIndex);
         if (this.configuration.Groups.Count == 0)
             this.selectedGroupIndex = -1;
@@ -1521,28 +1616,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var group = this.configuration.Groups[this.selectedGroupIndex];
         ImGui.TextDisabled("SWITCH GROUP");
-        ImGui.Separator();
+        ImGui.SameLine();
         ImGui.TextUnformatted(group.Name);
-        ImGui.TextDisabled($"Folder: {group.FolderName} · drag this group in the left tree to move it.");
-        ImGui.TextWrapped("Choose the affected item below, then add variants that affect it. Each member gets a switch command; the optional game command below runs after any switch in this group.");
-        var gameCommand = group.GameCommand;
-        ImGui.SetNextItemWidth(240);
-        if (ImGui.InputText("Optional game command", ref gameCommand, 64))
-        {
-            group.GameCommand = gameCommand;
-            this.SaveConfiguration();
-        }
+        ImGui.Separator();
+        this.DrawGroupGameCommand(group);
 
-        ImGui.TextDisabled("For example, set /throw to run it after every mod switch in this group. Leave blank to only switch mods.");
-        if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use a single slash command without arguments.");
-
-        var activeEffectCategory = this.DrawEffectSelector(group);
-        this.DrawInstalledModPicker(group, activeEffectCategory);
+        this.DrawInstalledModPicker(group);
         ImGui.Separator();
 
         if (group.Members.Count == 0)
-            ImGui.TextDisabled("No mods in this group yet. Select an affected item above, then add a matching mod.");
+            ImGui.TextDisabled("No mods in this group yet.");
 
         foreach (var member in group.Members.ToArray())
         {
@@ -1597,184 +1680,112 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.Separator();
     }
 
-    private string DrawEffectSelector(SwitchGroup group)
+    private void DrawGroupGameCommand(SwitchGroup group)
     {
-        ImGui.TextDisabled("Choose an affected item to narrow the mod list, or leave it set to All to search every installed mod.");
+        ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, 126f), true, ImGuiWindowFlags.None);
+        ImGui.TextUnformatted("Optional in-game command");
 
-        ImGui.PushID($"effect-tabs-{this.selectedGroupIndex}");
-        var categories = EffectCategories
-            .Where(category => category == "All"
-                ? this.availableEffects.Count > 0
-                : this.availableEffects.Any(effect => string.Equals(effect.Category, category, StringComparison.OrdinalIgnoreCase)))
-            .ToArray();
-        var activeCategory = "All";
-        if (categories.Length == 0)
+        var command = group.GameCommand;
+        ImGui.SetNextItemWidth(Math.Max(220f, ImGui.GetContentRegionAvail().X - 300f));
+        if (ImGui.InputTextWithHint("##group-game-command", "e.g. /emote", ref command, 64))
         {
-            ImGui.TextDisabled("No affected items are available for filtering. The mod list below includes all installed mods.");
+            group.GameCommand = command;
+            this.SaveConfiguration();
         }
-        else if (ImGui.BeginTabBar("EffectCategories", ImGuiTabBarFlags.FittingPolicyScroll))
+
+        if (ImGui.IsItemDeactivatedAfterEdit())
         {
-            foreach (var category in categories)
-            {
-                var effectCount = category == "All"
-                    ? this.availableEffects.Count
-                    : this.availableEffects.Count(effect => string.Equals(effect.Category, category, StringComparison.OrdinalIgnoreCase));
-                if (!ImGui.BeginTabItem($"{category} ({effectCount})"))
-                    continue;
-
-                activeCategory = category;
-                this.OnEffectTabChanged(group, category);
-                ImGui.PushID(category);
-                this.DrawAffectedItemCombo(group, category);
-                ImGui.PopID();
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+            group.GameCommand = NormalizeCommand(group.GameCommand);
+            this.SaveConfiguration();
+            if (group.EnableVanillaFallbackCommand)
+                this.RebuildCommandHandlers();
         }
-        ImGui.PopID();
 
-        if (group.EffectKey.Length > 0)
-            ImGui.TextWrapped($"Current group filter: {group.EffectCategory} · {group.EffectKey}");
+        if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments, e.g. /emote.");
+        ImGui.TextDisabled("Runs after every switch command in this group.");
+        this.DrawGroupOffCommandOption(group);
+        ImGui.EndChild();
+    }
+
+    private void DrawGroupOffCommandOption(SwitchGroup group)
+    {
+        var gameCommand = NormalizeCommand(group.GameCommand);
+        var canEnable = IsValidCommand(gameCommand);
+        var enabled = group.EnableVanillaFallbackCommand;
+
+        ImGui.BeginDisabled(!canEnable);
+        if (ImGui.Checkbox("Use vanilla emote upon typing this command", ref enabled))
+        {
+            group.EnableVanillaFallbackCommand = enabled;
+            this.SaveConfiguration();
+            this.RebuildCommandHandlers();
+        }
+        ImGui.EndDisabled();
+
+        if (canEnable)
+        {
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"Typing {gameCommand} disables every mod in this group, redraws if needed, then runs {gameCommand}.");
+        }
         else
-            ImGui.TextDisabled(activeCategory == "All"
-                ? "Current group filter: All installed mods"
-                : $"Current group filter: All mods affecting {activeCategory} items");
-
-        return activeCategory;
-    }
-
-    private void OnEffectTabChanged(SwitchGroup group, string category)
-    {
-        if (!this.activeEffectTabByGroup.TryGetValue(group, out var previousCategory))
         {
-            this.activeEffectTabByGroup[group] = category;
-            return;
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Enter one valid in-game command to enable this behavior.");
         }
 
-        if (string.Equals(previousCategory, category, StringComparison.OrdinalIgnoreCase))
-            return;
-
-        this.activeEffectTabByGroup[group] = category;
-        this.selectedModDirectory = string.Empty;
-        this.modSearch = string.Empty;
-
-        if (category == "All" || group.EffectKey.Length == 0)
-            return;
-
-        var selectedEffect = this.availableEffects.FirstOrDefault(effect =>
-            string.Equals(effect.Key, group.EffectKey, StringComparison.OrdinalIgnoreCase));
-        if (selectedEffect is not null
-            && string.Equals(selectedEffect.Category, category, StringComparison.OrdinalIgnoreCase))
-            return;
-
-        group.EffectCategory = category;
-        group.EffectKey = string.Empty;
-        this.SaveConfiguration();
+        if (this.groupCommandIssues.TryGetValue(group, out var issue))
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
     }
 
-    private void DrawAffectedItemCombo(SwitchGroup group, string category)
+    private void DrawInstalledModPicker(SwitchGroup group)
     {
-        var effects = this.availableEffects
-            .Where(effect => category == "All" || string.Equals(effect.Category, category, StringComparison.OrdinalIgnoreCase))
-            .ToArray();
-        var selectedEffect = effects.FirstOrDefault(effect =>
-            string.Equals(effect.Key, group.EffectKey, StringComparison.OrdinalIgnoreCase));
-        var preview = selectedEffect is null
-            ? group.EffectKey.Length == 0 && category == "All"
-                ? "All items"
-                : "Select an affected item..."
-            : $"{selectedEffect.Key} ({selectedEffect.ModCount} mods)";
-
-        ImGui.SetNextItemWidth(460);
-        if (ImGui.BeginCombo("Affected item", preview))
-        {
-            ImGui.SetNextItemWidth(-1);
-            ImGui.InputTextWithHint("##effect-search", "Search affected items...", ref this.effectSearch, 128);
-            if (category == "All" && ImGui.Selectable("All items", group.EffectKey.Length == 0))
-            {
-                group.EffectCategory = "All";
-                group.EffectKey = string.Empty;
-                this.selectedModDirectory = string.Empty;
-                this.modSearch = string.Empty;
-                this.SaveConfiguration();
-            }
-
-            foreach (var effect in effects)
-            {
-                if (this.effectSearch.Length > 0
-                    && !effect.Key.Contains(this.effectSearch, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var label = $"{effect.Key}  ({effect.ModCount} mods)##{effect.Category}:{effect.Key}";
-                var isSelected = string.Equals(effect.Key, group.EffectKey, StringComparison.OrdinalIgnoreCase);
-                if (ImGui.Selectable(label, isSelected, ImGuiSelectableFlags.None,
-                        new System.Numerics.Vector2(ImGui.GetContentRegionAvail().X, 0)))
-                {
-                    group.EffectCategory = effect.Category;
-                    group.EffectKey = effect.Key;
-                    this.selectedModDirectory = string.Empty;
-                    this.modSearch = string.Empty;
-                    this.SaveConfiguration();
-                }
-            }
-
-            ImGui.EndCombo();
-        }
-
-        if (group.EffectKey.Length > 0 && selectedEffect is null && category != "All")
-            ImGui.TextDisabled($"The current group filter is {group.EffectCategory}. Select an item here to change it.");
-        else if (group.EffectKey.Length > 0 && selectedEffect is null)
-            ImGui.TextDisabled("The current affected item is no longer reported by installed mods. Refresh the mod list or choose another item.");
-
-        if (group.EffectKey.Length > 0 && selectedEffect is not null)
-        {
-            var mismatchedMembers = group.Members.Count(member =>
-            {
-                var mod = this.installedMods.FirstOrDefault(candidate =>
-                    string.Equals(candidate.Directory, member.ModDirectory, StringComparison.OrdinalIgnoreCase));
-                return mod is not null && !ModAffects(mod, group.EffectKey);
-            });
-            if (mismatchedMembers > 0)
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f),
-                    $"{mismatchedMembers} existing group member(s) do not report this affected item; they remain in the group until removed.");
-        }
-    }
-
-    private void DrawInstalledModPicker(SwitchGroup group, string category)
-    {
-        var matchingMods = this.installedMods
-            .Where(mod => group.EffectKey.Length > 0
-                ? ModAffects(mod, group.EffectKey)
-                : category == "All" || mod.Effects.Any(effect =>
-                    string.Equals(effect.Category, category, StringComparison.OrdinalIgnoreCase)))
+        var availableMods = this.installedMods
             .Where(mod => !group.Members.Any(member => string.Equals(member.ModDirectory, mod.Directory, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
-        var selected = matchingMods.FirstOrDefault(mod =>
+        var selectedBeforeSearch = availableMods.FirstOrDefault(mod =>
             string.Equals(mod.Directory, this.selectedModDirectory, StringComparison.OrdinalIgnoreCase));
-        var preview = selected is null ? "Select a mod..." : selected.Name;
+        var preview = selectedBeforeSearch is null
+            ? "Search mod by mod name or effected item"
+            : selectedBeforeSearch.Name;
 
-        ImGui.TextDisabled(group.EffectKey.Length == 0
-            ? category == "All"
-                ? $"{matchingMods.Length} installed mod(s) available."
-                : $"{matchingMods.Length} installed mod(s) affecting {category} items."
-            : $"{matchingMods.Length} other installed mod(s) affect this item.");
-        ImGui.SetNextItemWidth(420);
+        ImGui.SetNextItemWidth(500);
         ImGui.SetNextWindowSizeConstraints(
-            new System.Numerics.Vector2(360, 0),
-            new System.Numerics.Vector2(520, float.MaxValue));
-        if (ImGui.BeginCombo("Matching mod", preview))
+            new System.Numerics.Vector2(420, 0),
+            new System.Numerics.Vector2(600, float.MaxValue));
+        if (ImGui.BeginCombo("##mod-picker", preview))
         {
             ImGui.SetNextItemWidth(-1);
-            ImGui.InputTextWithHint("##mod-search", "Filter matching mods...", ref this.modSearch, 128);
+            if (ImGui.IsWindowAppearing())
+                ImGui.SetKeyboardFocusHere();
+            if (ImGui.InputTextWithHint("##mod-search", "Type a mod name or effected item...", ref this.modSearch, 128))
+                this.selectedModDirectory = string.Empty;
+
+            var search = this.modSearch.Trim();
+            var matchingMods = availableMods
+                .Where(mod => search.Length == 0
+                    || mod.Name.Contains(search, StringComparison.OrdinalIgnoreCase)
+                    || mod.Directory.Contains(search, StringComparison.OrdinalIgnoreCase)
+                    || mod.Effects.Any(effect => effect.Key.Contains(search, StringComparison.OrdinalIgnoreCase)))
+                .ToArray();
+
+            if (matchingMods.Length == 0)
+                ImGui.TextDisabled("No installed mods match that mod name or effected item.");
+
             foreach (var mod in matchingMods)
             {
-                if (this.modSearch.Length > 0
-                    && !mod.Name.Contains(this.modSearch, StringComparison.OrdinalIgnoreCase)
-                    && !mod.Directory.Contains(this.modSearch, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                var label = $"{mod.Name}##{mod.Directory}";
+                var matchedEffects = search.Length == 0
+                    ? Array.Empty<string>()
+                    : mod.Effects
+                        .Select(effect => effect.Key)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Where(effect => effect.Contains(search, StringComparison.OrdinalIgnoreCase))
+                        .Take(2)
+                        .ToArray();
+                var matchDescription = matchedEffects.Length == 0
+                    ? string.Empty
+                    : $"  — {string.Join(", ", matchedEffects)}";
+                var label = $"{mod.Name}{matchDescription}##{mod.Directory}";
                 var itemWidth = new System.Numerics.Vector2(ImGui.GetContentRegionAvail().X, 0);
                 if (ImGui.Selectable(label, string.Equals(this.selectedModDirectory, mod.Directory, StringComparison.OrdinalIgnoreCase),
                         ImGuiSelectableFlags.None, itemWidth))
@@ -1784,6 +1795,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             ImGui.EndCombo();
         }
 
+        var selected = availableMods.FirstOrDefault(mod =>
+            string.Equals(mod.Directory, this.selectedModDirectory, StringComparison.OrdinalIgnoreCase));
         ImGui.SameLine();
         ImGui.BeginDisabled(selected is null);
         var addMod = ImGui.Button("Add mod");
@@ -1796,20 +1809,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 ModName = selected.Name,
                 Command = string.Empty,
             });
+            this.selectedModDirectory = string.Empty;
             this.SaveConfiguration();
             this.RebuildCommandHandlers();
         }
 
-        if (matchingMods.Length == 0)
-            ImGui.TextDisabled(group.EffectKey.Length == 0
-                ? category == "All"
-                    ? "No installed mods are available."
-                    : $"No installed mods affect {category} items."
-                : "No other installed mods report this affected item.");
+        if (availableMods.Length == 0)
+            ImGui.TextDisabled("All installed mods are already in this group.");
     }
-
-    private static bool ModAffects(InstalledMod mod, string effectKey)
-        => mod.Effects.Any(effect => string.Equals(effect.Key, effectKey, StringComparison.OrdinalIgnoreCase));
 
     private void SaveConfiguration()
         => this.pluginInterface.SavePluginConfig(this.configuration);
@@ -1843,9 +1850,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private sealed record InstalledMod(string Directory, string Name, List<ChangedEffect> Effects);
 
-    private sealed record ChangedEffect(string Key, string Category);
-
-    private sealed record EffectOption(string Category, string Key, int ModCount);
+    private sealed record ChangedEffect(string Key);
 
     private sealed record SwitchState(
         SwitchMember Member,
