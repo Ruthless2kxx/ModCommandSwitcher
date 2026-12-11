@@ -3,6 +3,6 @@
   "Author": "Ruthless2kxx",
   "Name": "Mod Command Switcher",
   "Punchline": "Switch Penumbra mod variants with your own commands.",
-  "Description": "Group Penumbra mods and switch between them with commands. Use one shared game command for a group or assign a different post-switch command to each mod.",
+  "Description": "Group Penumbra mods and switch between them with commands. Use one shared game command for a group or assign a different post-switch command to each mod. Open the plugin window with /modswitch.",
   "Tags": ["penumbra", "mods", "commands", "switch"]
 }
