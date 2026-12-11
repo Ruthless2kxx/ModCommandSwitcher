@@ -976,13 +976,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (ImGui.Button(supportButtonLabel))
                 Dalamud.Utility.Util.OpenLink("https://ko-fi.com/ruthless2kxx");
 
-            if (ImGui.SmallButton("Re-register commands"))
-            {
-                this.RebuildCommandHandlers();
-                this.SetAction($"Re-registered {this.registeredCommands.Count} switch commands.");
-            }
-
-            ImGui.SameLine();
             ImGui.TextDisabled($"{this.registeredCommands.Count} switch commands registered · {this.lastAction}");
             ImGui.Separator();
 
