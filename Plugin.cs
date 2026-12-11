@@ -60,7 +60,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private string apiStatus = "Checking Penumbra...";
     private string lastAction = "No command has run yet.";
     private string? selectedFolderName;
-    private string? folderToExpand;
+    private readonly HashSet<string> foldersToExpand = new(StringComparer.OrdinalIgnoreCase);
     private string newFolderName = string.Empty;
     private string newGroupName = string.Empty;
     private string newFolderError = string.Empty;
@@ -98,18 +98,27 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.uiBuilder = pluginInterface.UiBuilder;
         this.configuration = pluginInterface.GetPluginConfig() as PluginConfiguration ?? new PluginConfiguration();
         this.configuration.Folders ??= [];
+        this.configuration.FolderParents ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         this.configuration.Groups ??= [];
         var folders = this.configuration.Folders
             .Where(folder => !string.IsNullOrWhiteSpace(folder))
             .Select(folder => folder.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        var migratedConfiguration = this.configuration.Version < 8;
+        var configurationVersion = this.configuration.Version;
+        var migratedConfiguration = configurationVersion < 11;
         foreach (var group in this.configuration.Groups)
         {
             group.Members ??= [];
             group.GameCommand ??= string.Empty;
-            if (this.configuration.Version < 4)
+            if (configurationVersion < 11)
+            {
+                group.UsePerModCommands = string.Equals(group.CommandType, "Gear", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(group.CommandType, "Mount", StringComparison.OrdinalIgnoreCase);
+                group.CommandType = null;
+            }
+
+            if (configurationVersion < 4)
             {
                 var legacyGameCommands = group.Members
                     .Select(member => NormalizeCommand(member.GameCommand ?? string.Empty))
@@ -126,12 +135,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 }
             }
 
+            foreach (var member in group.Members)
+                member.AfterSwitchCommand ??= string.Empty;
+
             group.FolderName = group.FolderName?.Trim() ?? string.Empty;
-            if (group.FolderName.Length == 0)
+            if (group.FolderName.Length == 0 && configurationVersion < 9)
             {
                 group.FolderName = "Unfiled";
                 migratedConfiguration = true;
             }
+
+            if (group.FolderName.Length == 0)
+                continue;
 
             var canonicalFolder = folders.FirstOrDefault(folder => string.Equals(folder, group.FolderName, StringComparison.OrdinalIgnoreCase));
             if (canonicalFolder is null)
@@ -147,7 +162,42 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         this.configuration.Folders = folders;
-        this.configuration.Version = 8;
+        var folderParents = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (folder, parent) in this.configuration.FolderParents)
+        {
+            var canonicalFolder = folders.FirstOrDefault(candidate => string.Equals(candidate, folder, StringComparison.OrdinalIgnoreCase));
+            var canonicalParent = folders.FirstOrDefault(candidate => string.Equals(candidate, parent, StringComparison.OrdinalIgnoreCase));
+            if (canonicalFolder is null || canonicalParent is null || string.Equals(canonicalFolder, canonicalParent, StringComparison.OrdinalIgnoreCase))
+            {
+                migratedConfiguration = true;
+                continue;
+            }
+
+            folderParents[canonicalFolder] = canonicalParent;
+            migratedConfiguration |= !string.Equals(folder, canonicalFolder, StringComparison.Ordinal)
+                || !string.Equals(parent, canonicalParent, StringComparison.Ordinal);
+        }
+
+        foreach (var folder in folderParents.Keys.ToArray())
+        {
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { folder };
+            var current = folder;
+            while (folderParents.TryGetValue(current, out var parent))
+            {
+                if (!visited.Add(parent))
+                {
+                    folderParents.Remove(folder);
+                    migratedConfiguration = true;
+                    break;
+                }
+
+                current = parent;
+            }
+        }
+
+        migratedConfiguration |= folderParents.Count != this.configuration.FolderParents.Count;
+        this.configuration.FolderParents = folderParents;
+        this.configuration.Version = 11;
         if (migratedConfiguration)
             this.pluginInterface.SavePluginConfig(this.configuration);
 
@@ -386,8 +436,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var fallbackCandidates = this.configuration.Groups
-            .Where(group => group.EnableVanillaFallbackCommand)
+            .Where(group => !group.UsePerModCommands)
             .Select(group => (Group: group, GameCommand: NormalizeCommand(group.GameCommand)))
+            .Where(candidate => candidate.GameCommand.Length > 0)
             .ToArray();
 
         var duplicateFallbackCommands = fallbackCandidates
@@ -402,13 +453,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             if (!IsValidCommand(gameCommand))
             {
-                this.groupCommandIssues[group] = "Enter one valid in-game command before enabling this option.";
+                this.groupCommandIssues[group] = "Use one valid slash command, such as /hum.";
                 continue;
             }
 
             if (duplicateFallbackCommands.Contains(group))
             {
-                this.groupCommandIssues[group] = $"{gameCommand} is enabled for more than one group; only one group can handle it.";
+                this.groupCommandIssues[group] = $"{gameCommand} is configured for more than one group; only one group can handle it.";
                 continue;
             }
 
@@ -494,7 +545,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.SaveConfiguration();
             this.activeCollectionName = collection.EffectiveCollection.Name;
             this.SetAction($"Switched to {target.ModName} in {group.Name}.");
-            this.RunGameCommandAfterSwitch(group.GameCommand, player, changed);
+            this.RunGameCommandAfterSwitch(GetPostSwitchCommand(group, target), player, changed);
         }
         catch (Exception ex)
         {
@@ -828,9 +879,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        if (!IsValidCommand(command))
+        if (!IsValidGameCommand(command))
         {
-            this.lastAction += " The optional game command is invalid; use one slash command.";
+            this.lastAction += " The optional game command is invalid; use a slash command with optional arguments.";
             if (redrawNeeded)
                 this.RequestRedraw(player);
             return;
@@ -1001,23 +1052,43 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint("##group-filter", "Filter folders, groups, or mods...", ref this.groupFilter, 128);
 
-        ImGui.TextDisabled("Drag groups onto folders to move them. Drag folders onto folders to merge them.");
+        ImGui.TextDisabled("Drop groups onto folders to file them, or into blank space to unfile. Drop folders onto folders to nest them.");
         ImGui.Separator();
 
         var toolbarHeight = ImGui.GetFrameHeightWithSpacing() + 6f;
         ImGui.BeginChild("GroupTreeEntries", new System.Numerics.Vector2(0, -toolbarHeight), false, ImGuiWindowFlags.None);
-        if (this.configuration.Folders.Count == 0)
+        if (this.configuration.Folders.Count == 0 && !this.configuration.Groups.Any(group => group.FolderName.Length == 0))
         {
             ImGui.TextDisabled("Create a folder or group to get started.");
         }
         else
         {
-            foreach (var folder in this.configuration.Folders
-                         .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
-                         .ThenBy(name => name, StringComparer.Ordinal))
+            foreach (var folder in this.GetChildFolders(string.Empty))
             {
                 this.DrawFolderSection(folder);
             }
+
+            var rootGroups = this.configuration.Groups
+                .Select((group, index) => (Group: group, Index: index))
+                .Where(entry => entry.Group.FolderName.Length == 0)
+                .Where(entry => this.groupFilter.Length == 0 || this.GroupMatchesFilter(entry.Group))
+                .OrderBy(entry => entry.Group.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.Group.Name, StringComparer.Ordinal)
+                .ThenBy(entry => entry.Index);
+            foreach (var entry in rootGroups)
+                this.DrawGroupEntry(entry);
+        }
+
+        var emptySpace = ImGui.GetContentRegionAvail();
+        if (emptySpace.Y > 0)
+        {
+            ImGui.InvisibleButton("##root-drop-target", new System.Numerics.Vector2(emptySpace.X, emptySpace.Y));
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
+            {
+                this.selectedGroupIndex = -1;
+                this.selectedFolderName = null;
+            }
+            this.AcceptRootNavigationDrop();
         }
 
         ImGui.EndChild();
@@ -1037,7 +1108,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
             && this.configuration.Folders.Count == 1
             && string.Equals(this.selectedFolderName, "Unfiled", StringComparison.OrdinalIgnoreCase);
 
-        if (DrawNavigationIconButton(FontAwesomeIcon.FolderPlus, "Create folder"))
+        var selectedGroupFolder = selectedGroup
+            ? this.configuration.Groups[this.selectedGroupIndex].FolderName
+            : string.Empty;
+        var createFolderTooltip = selectedFolder
+            ? $"Create a subfolder inside {this.selectedFolderName}"
+            : selectedGroup && selectedGroupFolder.Length > 0
+                ? $"Create a subfolder inside {selectedGroupFolder}"
+                : "Create a top-level folder";
+        if (DrawNavigationIconButton(FontAwesomeIcon.FolderPlus, createFolderTooltip))
         {
             this.newFolderName = string.Empty;
             this.newFolderError = string.Empty;
@@ -1059,7 +1138,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             : selectedFolder
                 ? cannotDeleteOnlyUnfiled
                     ? "Create or rename another folder before deleting Unfiled."
-                    : "Delete the selected folder and move its groups to another folder. Hold Ctrl+Shift while clicking to confirm."
+                    : "Delete the selected folder and move its groups and child folders to its parent. Hold Ctrl+Shift while clicking to confirm."
                 : "Select a group or folder to delete it.";
         if (DrawNavigationIconButton(FontAwesomeIcon.Trash, deleteTooltip, !canDelete))
         {
@@ -1186,7 +1265,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return clicked;
     }
 
-    private void DrawFolderSection(string folderName)
+    private void DrawFolderSection(string folderName, bool showAllDescendants = false)
     {
         var allGroups = this.configuration.Groups
             .Select((group, index) => (Group: group, Index: index))
@@ -1195,24 +1274,22 @@ public sealed unsafe class Plugin : IDalamudPlugin
             .ThenBy(entry => entry.Group.Name, StringComparer.Ordinal)
             .ThenBy(entry => entry.Index)
             .ToArray();
-        var folderMatches = this.groupFilter.Length == 0
+        var folderMatches = showAllDescendants || this.groupFilter.Length == 0
             || folderName.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase);
+        var childFolders = this.GetChildFolders(folderName);
         var groups = folderMatches || this.groupFilter.Length == 0
             ? allGroups
             : allGroups.Where(entry => GroupMatchesFilter(entry.Group)).ToArray();
-        if (!folderMatches && groups.Length == 0)
+        var visibleChildFolders = folderMatches
+            ? childFolders
+            : childFolders.Where(this.FolderTreeMatchesFilter).ToArray();
+        if (!folderMatches && groups.Length == 0 && visibleChildFolders.Length == 0)
             return;
 
         ImGui.PushID($"folder:{folderName}");
-        if (this.folderToExpand is not null && string.Equals(this.folderToExpand, folderName, StringComparison.OrdinalIgnoreCase))
-        {
+        if (this.foldersToExpand.Remove(folderName)
+            || (this.groupFilter.Length > 0 && (folderMatches || groups.Length > 0 || visibleChildFolders.Length > 0)))
             ImGui.SetNextItemOpen(true, ImGuiCond.Always);
-            this.folderToExpand = null;
-        }
-        else if (this.groupFilter.Length > 0 && groups.Length > 0)
-        {
-            ImGui.SetNextItemOpen(true, ImGuiCond.Always);
-        }
 
         var flags = ImGuiTreeNodeFlags.SpanAvailWidth;
         if (string.Equals(this.selectedFolderName, folderName, StringComparison.OrdinalIgnoreCase))
@@ -1240,55 +1317,61 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 var folderIndex = this.configuration.Folders.FindIndex(folder =>
                     string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase));
                 ImGui.SetDragDropPayload("ModCommandSwitcherFolder"u8, BitConverter.GetBytes(folderIndex), ImGuiCond.Once);
-                ImGui.TextUnformatted($"Merge {folderName} into another folder");
+                ImGui.TextUnformatted($"Move {folderName} inside another folder");
                 ImGui.EndDragDropSource();
             }
         }
 
         if (isOpen)
         {
+            foreach (var childFolder in visibleChildFolders)
+                this.DrawFolderSection(childFolder, folderMatches);
+
             foreach (var entry in groups)
-            {
-                ImGui.PushID(entry.Index);
-                var label = $"{entry.Group.Name} ({entry.Group.Members.Count})";
-                var clicked = ImGui.Selectable(label, this.selectedGroupIndex == entry.Index, ImGuiSelectableFlags.None,
-                    new System.Numerics.Vector2(ImGui.GetContentRegionAvail().X, 0));
-                var groupRightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
-                if (clicked)
-                {
-                    this.selectedGroupIndex = this.selectedGroupIndex == entry.Index ? -1 : entry.Index;
-                    this.selectedFolderName = null;
-                }
-                else if (groupRightClicked)
-                {
-                    this.selectedGroupIndex = entry.Index;
-                    this.selectedFolderName = null;
-                }
-
-                var groupContextOpen = ImGui.BeginPopupContextItem("GroupContextMenu");
-                if (groupContextOpen)
-                {
-                    if (ImGui.MenuItem("Rename"))
-                        this.StartGroupRename(entry.Index);
-                    ImGui.EndPopup();
-                }
-
-                if (!groupContextOpen)
-                {
-                    this.AcceptNavigationDrop(entry.Group.FolderName);
-
-                    if (ImGui.BeginDragDropSource())
-                    {
-                        ImGui.SetDragDropPayload("ModCommandSwitcherGroup"u8, BitConverter.GetBytes(entry.Index), ImGuiCond.Once);
-                        ImGui.TextUnformatted($"Move {entry.Group.Name} to another folder");
-                        ImGui.EndDragDropSource();
-                    }
-                }
-
-                ImGui.PopID();
-            }
+                this.DrawGroupEntry(entry);
 
             ImGui.TreePop();
+        }
+
+        ImGui.PopID();
+    }
+
+    private void DrawGroupEntry((SwitchGroup Group, int Index) entry)
+    {
+        ImGui.PushID(entry.Index);
+        var label = $"{entry.Group.Name} ({entry.Group.Members.Count})";
+        var clicked = ImGui.Selectable(label, this.selectedGroupIndex == entry.Index, ImGuiSelectableFlags.None,
+            new System.Numerics.Vector2(ImGui.GetContentRegionAvail().X, 0));
+        var groupRightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
+        if (clicked)
+        {
+            this.selectedGroupIndex = this.selectedGroupIndex == entry.Index ? -1 : entry.Index;
+            this.selectedFolderName = null;
+        }
+        else if (groupRightClicked)
+        {
+            this.selectedGroupIndex = entry.Index;
+            this.selectedFolderName = null;
+        }
+
+        var groupContextOpen = ImGui.BeginPopupContextItem("GroupContextMenu");
+        if (groupContextOpen)
+        {
+            if (ImGui.MenuItem("Rename"))
+                this.StartGroupRename(entry.Index);
+            ImGui.EndPopup();
+        }
+
+        if (!groupContextOpen)
+        {
+            this.AcceptNavigationDrop(entry.Group.FolderName);
+
+            if (ImGui.BeginDragDropSource())
+            {
+                ImGui.SetDragDropPayload("ModCommandSwitcherGroup"u8, BitConverter.GetBytes(entry.Index), ImGuiCond.Once);
+                ImGui.TextUnformatted($"Move {entry.Group.Name} to another folder");
+                ImGui.EndDragDropSource();
+            }
         }
 
         ImGui.PopID();
@@ -1302,8 +1385,85 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return group.Members.Any(member =>
             member.ModName.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase)
             || member.ModDirectory.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase)
-            || member.Command.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase))
+            || member.Command.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase)
+            || member.AfterSwitchCommand.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase))
             || group.GameCommand.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string[] GetChildFolders(string parentFolder)
+        => this.configuration.Folders
+            .Where(folder => string.Equals(this.GetFolderParent(folder), parentFolder, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(folder => folder, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(folder => folder, StringComparer.Ordinal)
+            .ToArray();
+
+    private string GetFolderParent(string folderName)
+        => this.configuration.FolderParents.TryGetValue(folderName, out var parentFolder)
+            ? parentFolder
+            : string.Empty;
+
+    private void SetFolderParent(string folderName, string parentFolder)
+    {
+        if (parentFolder.Length == 0)
+            this.configuration.FolderParents.Remove(folderName);
+        else
+            this.configuration.FolderParents[folderName] = parentFolder;
+    }
+
+    private string GetOrCreateUnfiledFolder()
+    {
+        var folder = this.configuration.Folders.FirstOrDefault(name =>
+            string.Equals(name, "Unfiled", StringComparison.OrdinalIgnoreCase));
+        if (folder is not null)
+        {
+            if (this.GetFolderParent(folder).Length > 0)
+            {
+                this.SetFolderParent(folder, string.Empty);
+                this.SaveConfiguration();
+                this.lastAction = "Moved Unfiled to the top level.";
+            }
+
+            this.ExpandFolderPath(folder);
+            return folder;
+        }
+
+        this.configuration.Folders.Add("Unfiled");
+        this.ExpandFolderPath("Unfiled");
+        return "Unfiled";
+    }
+
+    private void ExpandFolderPath(string folderName)
+    {
+        var current = folderName;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (current.Length > 0 && visited.Add(current))
+        {
+            this.foldersToExpand.Add(current);
+            current = this.GetFolderParent(current);
+        }
+    }
+
+    private bool FolderTreeMatchesFilter(string folderName)
+        => folderName.Contains(this.groupFilter, StringComparison.OrdinalIgnoreCase)
+            || this.configuration.Groups.Any(group =>
+                string.Equals(group.FolderName, folderName, StringComparison.OrdinalIgnoreCase)
+                && this.GroupMatchesFilter(group))
+            || this.GetChildFolders(folderName).Any(this.FolderTreeMatchesFilter);
+
+    private void AcceptRootNavigationDrop()
+    {
+        if (!ImGui.BeginDragDropTarget())
+            return;
+
+        var groupPayload = ImGui.AcceptDragDropPayload("ModCommandSwitcherGroup"u8, ImGuiDragDropFlags.None);
+        if (!groupPayload.IsNull && groupPayload.IsDelivery() && groupPayload.DataSize >= sizeof(int))
+            this.MoveGroupToFolder(*(int*)groupPayload.Data, string.Empty);
+
+        var folderPayload = ImGui.AcceptDragDropPayload("ModCommandSwitcherFolder"u8, ImGuiDragDropFlags.None);
+        if (!folderPayload.IsNull && folderPayload.IsDelivery() && folderPayload.DataSize >= sizeof(int))
+            this.MoveFolderToParent(*(int*)folderPayload.Data, string.Empty);
+
+        ImGui.EndDragDropTarget();
     }
 
     private void AcceptNavigationDrop(string destinationFolder)
@@ -1317,7 +1477,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var folderPayload = ImGui.AcceptDragDropPayload("ModCommandSwitcherFolder"u8, ImGuiDragDropFlags.None);
         if (!folderPayload.IsNull && folderPayload.IsDelivery() && folderPayload.DataSize >= sizeof(int))
-            this.MergeFolderIntoFolder(*(int*)folderPayload.Data, destinationFolder);
+            this.MoveFolderToParent(*(int*)folderPayload.Data, destinationFolder);
 
         ImGui.EndDragDropTarget();
     }
@@ -1337,11 +1497,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return false;
         }
 
+        var parentFolder = this.selectedFolderName;
+        if (parentFolder is null && this.selectedGroupIndex >= 0 && this.selectedGroupIndex < this.configuration.Groups.Count)
+            parentFolder = this.configuration.Groups[this.selectedGroupIndex].FolderName;
+        if (parentFolder is not null && !this.configuration.Folders.Contains(parentFolder, StringComparer.OrdinalIgnoreCase))
+            parentFolder = null;
+
         this.configuration.Folders.Add(name);
-        this.folderToExpand = name;
+        this.SetFolderParent(name, parentFolder ?? string.Empty);
+        this.ExpandFolderPath(name);
         this.SelectFolder(name);
         this.SaveConfiguration();
-        this.lastAction = $"Created folder {name}.";
+        this.lastAction = parentFolder is null
+            ? $"Created top-level folder {name}."
+            : $"Created folder {name} inside {parentFolder}.";
         return true;
     }
 
@@ -1363,12 +1532,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var folder = this.selectedFolderName;
         if (folder is null && this.selectedGroupIndex >= 0 && this.selectedGroupIndex < this.configuration.Groups.Count)
             folder = this.configuration.Groups[this.selectedGroupIndex].FolderName;
-        if (folder is null || !this.configuration.Folders.Contains(folder, StringComparer.OrdinalIgnoreCase))
+        if (folder is null || (folder.Length > 0 && !this.configuration.Folders.Contains(folder, StringComparer.OrdinalIgnoreCase)))
         {
-            if (this.configuration.Folders.Count == 0)
-                this.configuration.Folders.Add("Unfiled");
-            folder = this.configuration.Folders.FirstOrDefault(name => string.Equals(name, "Unfiled", StringComparison.OrdinalIgnoreCase))
-                ?? this.configuration.Folders.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).First();
+            folder = this.GetOrCreateUnfiledFolder();
         }
 
         var group = new SwitchGroup
@@ -1379,7 +1545,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.configuration.Groups.Add(group);
         this.selectedGroupIndex = this.configuration.Groups.Count - 1;
         this.selectedFolderName = null;
-        this.folderToExpand = folder;
+        this.ExpandFolderPath(folder);
         this.SaveConfiguration();
         this.RebuildCommandHandlers();
         this.lastAction = $"Created group {name}.";
@@ -1423,11 +1589,18 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void DeleteFolder(string folderName)
     {
-        var fallback = this.configuration.Folders
-            .Where(folder => !string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase))
-            .OrderBy(folder => folder, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault();
-        if (fallback is null)
+        var parentFolder = this.GetFolderParent(folderName);
+        var childFolders = this.GetChildFolders(folderName);
+        var fallback = parentFolder;
+        if (fallback.Length == 0)
+        {
+            fallback = this.GetChildFolders(string.Empty)
+                .FirstOrDefault(folder => !string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase))
+                ?? childFolders.FirstOrDefault()
+                ?? string.Empty;
+        }
+
+        if (fallback.Length == 0)
         {
             if (string.Equals(folderName, "Unfiled", StringComparison.OrdinalIgnoreCase))
             {
@@ -1435,18 +1608,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            fallback = "Unfiled";
-            this.configuration.Folders.Add(fallback);
+            fallback = this.GetOrCreateUnfiledFolder();
         }
 
-        this.configuration.Folders.RemoveAll(folder => string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase));
+        foreach (var childFolder in childFolders)
+            this.SetFolderParent(childFolder, parentFolder);
+
         foreach (var group in this.configuration.Groups.Where(group =>
                      string.Equals(group.FolderName, folderName, StringComparison.OrdinalIgnoreCase)))
             group.FolderName = fallback;
 
+        this.configuration.FolderParents.Remove(folderName);
+        this.configuration.Folders.RemoveAll(folder => string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase));
+
         this.SaveConfiguration();
         this.SelectFolder(fallback);
-        this.lastAction = $"Removed folder {folderName}; its groups were moved to {fallback}.";
+        this.ExpandFolderPath(fallback);
+        this.lastAction = $"Removed folder {folderName}; its groups and child folders were moved to {fallback}.";
     }
 
     private bool RenameFolder(string oldName, string newName)
@@ -1474,12 +1652,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (string.Equals(oldName, newName, StringComparison.Ordinal))
             return true;
 
+        var parentFolder = this.GetFolderParent(oldName);
+        var childFolders = this.GetChildFolders(oldName);
         this.configuration.Folders[folderIndex] = newName;
+        this.configuration.FolderParents.Remove(oldName);
+        this.SetFolderParent(newName, parentFolder);
+        foreach (var childFolder in childFolders)
+            this.SetFolderParent(childFolder, newName);
         foreach (var group in this.configuration.Groups.Where(group =>
                      string.Equals(group.FolderName, oldName, StringComparison.OrdinalIgnoreCase)))
             group.FolderName = newName;
 
         this.SelectFolder(newName);
+        this.ExpandFolderPath(newName);
         this.SaveConfiguration();
         this.lastAction = $"Renamed folder to {newName}.";
         return true;
@@ -1519,36 +1704,56 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (groupIndex < 0 || groupIndex >= this.configuration.Groups.Count)
             return;
 
+        if (folderName.Length > 0 && !this.configuration.Folders.Contains(folderName, StringComparer.OrdinalIgnoreCase))
+            return;
+
         var group = this.configuration.Groups[groupIndex];
         if (string.Equals(group.FolderName, folderName, StringComparison.OrdinalIgnoreCase))
             return;
 
         group.FolderName = folderName;
         this.SaveConfiguration();
-        this.lastAction = $"Moved {group.Name} to {folderName}.";
+        if (folderName.Length > 0)
+            this.ExpandFolderPath(folderName);
+        this.lastAction = folderName.Length == 0
+            ? $"Moved {group.Name} out of its folder."
+            : $"Moved {group.Name} to {folderName}.";
     }
 
-    private void MergeFolderIntoFolder(int sourceFolderIndex, string destinationFolder)
+    private void MoveFolderToParent(int sourceFolderIndex, string destinationFolder)
     {
-        if (sourceFolderIndex < 0 || sourceFolderIndex >= this.configuration.Folders.Count
-            || !this.configuration.Folders.Contains(destinationFolder, StringComparer.OrdinalIgnoreCase))
+        if (sourceFolderIndex < 0 || sourceFolderIndex >= this.configuration.Folders.Count)
             return;
 
         var sourceFolder = this.configuration.Folders[sourceFolderIndex];
+        if (destinationFolder.Length > 0
+            && !this.configuration.Folders.Contains(destinationFolder, StringComparer.OrdinalIgnoreCase))
+            return;
+
         if (string.Equals(sourceFolder, destinationFolder, StringComparison.OrdinalIgnoreCase))
             return;
 
-        foreach (var group in this.configuration.Groups.Where(group =>
-                     string.Equals(group.FolderName, sourceFolder, StringComparison.OrdinalIgnoreCase)))
-            group.FolderName = destinationFolder;
+        if (string.Equals(this.GetFolderParent(sourceFolder), destinationFolder, StringComparison.OrdinalIgnoreCase))
+            return;
 
-        this.configuration.Folders.RemoveAt(sourceFolderIndex);
-        if (string.Equals(this.selectedFolderName, sourceFolder, StringComparison.OrdinalIgnoreCase))
-            this.SelectFolder(destinationFolder);
+        var ancestor = destinationFolder;
+        while (ancestor.Length > 0)
+        {
+            if (string.Equals(ancestor, sourceFolder, StringComparison.OrdinalIgnoreCase))
+            {
+                this.lastAction = "A folder cannot be moved inside itself or one of its subfolders.";
+                return;
+            }
 
-        this.folderToExpand = destinationFolder;
+            ancestor = this.GetFolderParent(ancestor);
+        }
+
+        this.SetFolderParent(sourceFolder, destinationFolder);
         this.SaveConfiguration();
-        this.lastAction = $"Merged folder {sourceFolder} into {destinationFolder}.";
+        this.ExpandFolderPath(sourceFolder);
+        this.lastAction = destinationFolder.Length == 0
+            ? $"Moved {sourceFolder} to the top level."
+            : $"Moved {sourceFolder} inside {destinationFolder}.";
     }
 
     private void DeleteGroup(int groupIndex)
@@ -1598,8 +1803,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var count = this.configuration.Groups.Count(group =>
             string.Equals(group.FolderName, selectedFolder, StringComparison.OrdinalIgnoreCase));
-        ImGui.TextDisabled($"{count} groups. Removing a folder moves its groups to another folder.");
-        ImGui.TextWrapped("Right-click this folder in the navigation pane to rename it. Drag groups onto folders to move them.");
+        var childFolderCount = this.GetChildFolders(selectedFolder).Length;
+        ImGui.TextDisabled($"{count} groups · {childFolderCount} subfolders. Deleting this folder moves its groups to its parent and lifts its subfolders up.");
+        ImGui.TextWrapped("Right-click to rename. Drag groups onto folders to file them, or drop a group in the empty navigation area to make it top-level. Drag folders onto folders to nest them.");
     }
 
     private void DrawSelectedGroup()
@@ -1645,6 +1851,26 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (this.commandIssues.TryGetValue(member, out var issue))
                 ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
 
+            if (group.UsePerModCommands)
+            {
+                var afterSwitchCommand = member.AfterSwitchCommand;
+                ImGui.SetNextItemWidth(420);
+                if (ImGui.InputTextWithHint("In-game command after switch", "Enter command...", ref afterSwitchCommand, 256))
+                {
+                    member.AfterSwitchCommand = afterSwitchCommand;
+                    this.SaveConfiguration();
+                }
+
+                if (ImGui.IsItemDeactivatedAfterEdit())
+                {
+                    member.AfterSwitchCommand = NormalizeCommand(member.AfterSwitchCommand);
+                    this.SaveConfiguration();
+                }
+
+                if (member.AfterSwitchCommand.Length > 0 && !IsValidGameCommand(NormalizeCommand(member.AfterSwitchCommand)))
+                    ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), "Use a slash command, with optional arguments.");
+            }
+
             if (ImGui.Button("Test switch"))
                 this.Activate(member);
 
@@ -1675,60 +1901,54 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void DrawGroupGameCommand(SwitchGroup group)
     {
-        ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, 126f), true, ImGuiWindowFlags.None);
-        ImGui.TextUnformatted("Optional in-game command");
+        ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, 176f), true, ImGuiWindowFlags.None);
+        ImGui.TextUnformatted(group.UsePerModCommands ? "Per-mod in-game commands" : "Global in-game command");
 
-        var command = group.GameCommand;
-        ImGui.SetNextItemWidth(Math.Max(220f, ImGui.GetContentRegionAvail().X - 300f));
-        if (ImGui.InputTextWithHint("##group-game-command", "e.g. /emote", ref command, 64))
+        if (!group.UsePerModCommands)
         {
-            group.GameCommand = command;
-            this.SaveConfiguration();
-        }
+            var command = group.GameCommand;
+            ImGui.SetNextItemWidth(-1);
+            if (ImGui.InputTextWithHint("##group-game-command", "e.g. /hum", ref command, 64))
+            {
+                group.GameCommand = command;
+                this.SaveConfiguration();
+            }
 
-        if (ImGui.IsItemDeactivatedAfterEdit())
-        {
-            group.GameCommand = NormalizeCommand(group.GameCommand);
-            this.SaveConfiguration();
-            if (group.EnableVanillaFallbackCommand)
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                group.GameCommand = NormalizeCommand(group.GameCommand);
+                this.SaveConfiguration();
                 this.RebuildCommandHandlers();
-        }
+            }
 
-        if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments, e.g. /emote.");
-        ImGui.TextDisabled("Runs after every switch command in this group.");
-        this.DrawGroupOffCommandOption(group);
-        ImGui.EndChild();
-    }
+            if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
+                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments, e.g. /hum.");
+            else
+                ImGui.TextDisabled("Runs after each switch. Typing it disables this group, then runs it.");
 
-    private void DrawGroupOffCommandOption(SwitchGroup group)
-    {
-        var gameCommand = NormalizeCommand(group.GameCommand);
-        var canEnable = IsValidCommand(gameCommand);
-        var enabled = group.EnableVanillaFallbackCommand;
-
-        ImGui.BeginDisabled(!canEnable);
-        if (ImGui.Checkbox("Use vanilla emote upon typing this command", ref enabled))
-        {
-            group.EnableVanillaFallbackCommand = enabled;
-            this.SaveConfiguration();
-            this.RebuildCommandHandlers();
-        }
-        ImGui.EndDisabled();
-
-        if (canEnable)
-        {
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"Typing {gameCommand} disables every mod in this group, redraws if needed, then runs {gameCommand}.");
+            if (this.groupCommandIssues.TryGetValue(group, out var issue))
+                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
         }
         else
         {
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Enter one valid in-game command to enable this behavior.");
+            ImGui.TextWrapped("Each mod can run a different command after its switch command.");
+            ImGui.TextDisabled("Examples:");
+            ImGui.TextWrapped("Gear: /glamour apply Design Name | <me>");
+            ImGui.TextWrapped("Mount: /mount \"mount name\"");
+            ImGui.TextDisabled("Enter the command below that mod's switch command.");
         }
 
-        if (this.groupCommandIssues.TryGetValue(group, out var issue))
-            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
+        ImGui.SetCursorPosY(ImGui.GetWindowHeight() - 34f);
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - 205f));
+        var usePerModCommands = group.UsePerModCommands;
+        if (ImGui.Checkbox("Use per-mod commands", ref usePerModCommands))
+        {
+            group.UsePerModCommands = usePerModCommands;
+            this.SaveConfiguration();
+            this.RebuildCommandHandlers();
+        }
+
+        ImGui.EndChild();
     }
 
     private void DrawInstalledModPicker(SwitchGroup group)
@@ -1823,6 +2043,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return command[0] == '/' ? command : $"/{command}";
     }
 
+    private static string GetPostSwitchCommand(SwitchGroup group, SwitchMember member)
+        => group.UsePerModCommands ? member.AfterSwitchCommand : group.GameCommand;
+
     private static bool IsValidCommand(string command)
     {
         if (command.Length < 2 || command[0] != '/' || !char.IsAsciiLetter(command[1]))
@@ -1836,6 +2059,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         return true;
+    }
+
+    private static bool IsValidGameCommand(string command)
+    {
+        if (command.Length < 2 || command[0] != '/' || command.Any(character => character is '\r' or '\n'))
+            return false;
+
+        var commandEnd = command.IndexOfAny([' ', '\t']);
+        var commandName = commandEnd < 0 ? command : command[..commandEnd];
+        return IsValidCommand(commandName);
     }
 
     private static Dictionary<string, List<string>> CloneSettings(Dictionary<string, List<string>> settings)

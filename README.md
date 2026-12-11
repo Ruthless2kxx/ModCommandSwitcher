@@ -7,7 +7,7 @@ A standalone Dalamud dev plugin for switching among user-defined Penumbra mod va
 - Create a switch group for mods that should not be active together.
 - Add installed Penumbra mods to that group and assign each a slash command.
 - A command enables its mod and disables only the other mods in that group. Mods in other groups are untouched.
-- Optionally set one game command on a group to run after any member in that group is activated, such as the emote the variants replace.
+- Choose one shared game command for a group, or use per-mod commands that run after switching (for example, applying a Glamourer design or summoning a mount).
 - The plugin edits the collection currently resolved for your logged-in character, not the collection selected in Penumbra's Mods tab.
 - Commands update only the saved enabled state of mods in the collection currently resolved for your character. Option selections and priorities are preserved, and changes remain in Penumbra after the plugin is unloaded.
 
