@@ -6,7 +6,7 @@ namespace ModCommandSwitcher;
 
 public sealed class PluginConfiguration : IPluginConfiguration
 {
-    public int Version { get; set; } = 11;
+    public int Version { get; set; } = 12;
 
     public List<string> Folders { get; set; } = [];
 
@@ -24,6 +24,8 @@ public sealed class SwitchGroup
     public string GameCommand { get; set; } = string.Empty;
 
     public bool UsePerModCommands { get; set; }
+
+    public bool EnableVanillaFallbackCommand { get; set; }
 
     // Read once when migrating configurations from the former Emote/Gear/Mount selector.
     public string? CommandType { get; set; }

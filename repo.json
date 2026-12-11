@@ -3,14 +3,14 @@
     "Author": "Ruthless2kxx",
     "Name": "Mod Command Switcher",
     "InternalName": "ModCommandSwitcher",
-    "AssemblyVersion": "0.1.18.0",
+    "AssemblyVersion": "0.1.19.0",
     "Description": "Group Penumbra mods and switch between them with commands. Use one shared game command for a group or assign a different post-switch command to each mod. Open the plugin window with /modswitch.",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "Punchline": "Switch Penumbra mod variants with your own commands.",
     "RepoUrl": "https://github.com/Ruthless2kxx/ModCommandSwitcher",
-    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.18/ModCommandSwitcher-Dev-0.1.18.zip",
-    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.18/ModCommandSwitcher-Dev-0.1.18.zip",
-    "LastUpdate": "1796992138"
+    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.19/ModCommandSwitcher-Dev-0.1.19.zip",
+    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.19/ModCommandSwitcher-Dev-0.1.19.zip",
+    "LastUpdate": "1796992955"
   }
 ]

@@ -106,7 +106,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var configurationVersion = this.configuration.Version;
-        var migratedConfiguration = configurationVersion < 11;
+        var migratedConfiguration = configurationVersion < 12;
         foreach (var group in this.configuration.Groups)
         {
             group.Members ??= [];
@@ -117,6 +117,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     || string.Equals(group.CommandType, "Mount", StringComparison.OrdinalIgnoreCase);
                 group.CommandType = null;
             }
+
+            // Version 11 intercepted every configured group command. Preserve that behavior for existing users.
+            if (configurationVersion == 11 && !group.UsePerModCommands && NormalizeCommand(group.GameCommand).Length > 0)
+                group.EnableVanillaFallbackCommand = true;
 
             if (configurationVersion < 4)
             {
@@ -197,7 +201,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         migratedConfiguration |= folderParents.Count != this.configuration.FolderParents.Count;
         this.configuration.FolderParents = folderParents;
-        this.configuration.Version = 11;
+        this.configuration.Version = 12;
         if (migratedConfiguration)
             this.pluginInterface.SavePluginConfig(this.configuration);
 
@@ -436,7 +440,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var fallbackCandidates = this.configuration.Groups
-            .Where(group => !group.UsePerModCommands)
+            .Where(group => !group.UsePerModCommands && group.EnableVanillaFallbackCommand)
             .Select(group => (Group: group, GameCommand: NormalizeCommand(group.GameCommand)))
             .Where(candidate => candidate.GameCommand.Length > 0)
             .ToArray();
@@ -1924,10 +1928,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
                 ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments, e.g. /hum.");
             else
-                ImGui.TextDisabled("Runs after each switch. Typing it disables this group, then runs it.");
+                ImGui.TextDisabled("Runs after each switch command in this group.");
 
             if (this.groupCommandIssues.TryGetValue(group, out var issue))
                 ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
+
+            var enableVanillaFallback = group.EnableVanillaFallbackCommand;
+            if (ImGui.Checkbox("Use vanilla emote upon typing this command", ref enableVanillaFallback))
+            {
+                group.EnableVanillaFallbackCommand = enableVanillaFallback;
+                this.SaveConfiguration();
+                this.RebuildCommandHandlers();
+            }
+
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Typing this command disables every mod in the group, redraws if needed, then runs the vanilla emote.");
         }
         else
         {
