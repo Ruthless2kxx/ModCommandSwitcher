@@ -4,9 +4,9 @@ Mod Command Switcher is a Dalamud companion plugin for Penumbra. It lets you org
 
 ## How it works
 
-Add related mods to a group and give each member a switch command. When you run one, the plugin enables that member and disables the other members in the same group. It changes only their enabled states in the collection Penumbra resolves for your character; priorities and option selections are preserved. A character redraw is requested when needed.
+Add related mods to a group and give each member a switch command. By default, running one enables that member and disables the other members in the same group. It changes only their enabled states in the collection Penumbra resolves for your character; priorities and option selections are preserved. A character redraw is requested when needed.
 
-Groups are configured manually. Mod Command Switcher does not detect conflicts, and it disables every other mod in the selected group even if those mods do not actually conflict. Mods in other groups are unaffected.
+Groups are configured manually. Mod Command Switcher does not detect conflicts. By default, it disables every other mod in the selected group even if they do not conflict; **Independent commands** leaves the other group members unchanged. Mods in other groups are unaffected.
 
 ## Group targets and commands
 
@@ -20,6 +20,8 @@ The target assigns the group's command behavior automatically:
 
 Every mod keeps its own switch command, regardless of target type.
 
+Groups can instead use **Independent commands**. This hides the affected-item picker and makes each command affect only its assigned mod; other group members stay as they are. This mode does not handle conflicts. In this mode, each mod can have an optional in-game command that runs when enabled. Mods affecting customisation can also have a per-mod **Toggle on/off** checkbox.
+
 ## Glamourer designs
 
 When Glamourer is available, you can link a design to a group member. Running that member's switch command applies the linked design after the mod switch and any necessary redraw. Applying a design directly in Glamourer does not switch Mod Command Switcher group members.
@@ -31,6 +33,7 @@ When Glamourer is available, you can link a design to a group member. Running th
 - Automatically play the selected emote, or use its native command for vanilla fallback.
 - Optionally run the selected mount's summon command after switching.
 - Use optional per-mod follow-up commands for other effect types.
+- Use **Independent commands** for groups whose mods should remain enabled separately; optionally toggle customisation mods on and off individually.
 - Link Glamourer designs to mod switch commands.
 - Groups start at the top level; folders are optional. Create nested folders and organize them with drag and drop.
 - Switch between makeup and other appearance mods using manually configured groups.
@@ -45,8 +48,8 @@ Enabled states are saved in Penumbra. Unloading or uninstalling Mod Command Swit
 
 1. Open the plugin with `/modswitch`.
 2. Create a group and add installed mods.
-3. Choose the group's affected item, then import matching mods or add them manually.
-4. Assign a switch command to each mod and configure any target-specific options or Glamourer links.
+3. For an exclusive group, choose its affected item and import matching mods or add them manually. For unrelated mods, enable **Independent commands** and add members manually.
+4. Assign a switch command to each mod and configure any in-game commands, toggles, or Glamourer links.
 
 ## Install for local testing
 

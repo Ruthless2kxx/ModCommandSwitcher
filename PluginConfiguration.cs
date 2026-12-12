@@ -30,6 +30,8 @@ public sealed class SwitchGroup
 
     public string SelectedEffectKey { get; set; } = string.Empty;
 
+    public bool IndependentCommands { get; set; }
+
     public bool RunSelectedEmoteAfterSwitch { get; set; }
 
     public bool RunSelectedMountAfterSwitch { get; set; } = true;
@@ -61,6 +63,8 @@ public sealed class SwitchMember
     public string Command { get; set; } = string.Empty;
 
     public string AfterSwitchCommand { get; set; } = string.Empty;
+
+    public bool ToggleEnabledOnCommand { get; set; }
 
     public Guid? GlamourerDesignId { get; set; }
 

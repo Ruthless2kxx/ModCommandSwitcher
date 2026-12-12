@@ -3,14 +3,14 @@
     "Author": "Ruthless2kxx",
     "Name": "Mod Command Switcher",
     "InternalName": "ModCommandSwitcher",
-    "AssemblyVersion": "0.1.21.0",
-    "Description": "Group Penumbra mods by affected item and switch members with custom slash commands. Emote targets can play their native emote, mount targets can summon the selected mount, and other targets support optional per-mod commands and linked Glamourer designs. Open with /modswitch.",
+    "AssemblyVersion": "0.1.22.0",
+    "Description": "Group Penumbra mods for exclusive switching or independent per-mod commands. Configure emote actions, customisation toggles, optional in-game commands, and linked Glamourer designs. Open with /modswitch.",
     "ApplicableVersion": "any",
     "DalamudApiLevel": 15,
     "Punchline": "Switch Penumbra mods with your own commands.",
     "RepoUrl": "https://github.com/Ruthless2kxx/ModCommandSwitcher",
-    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.21/ModCommandSwitcher-Dev-0.1.21.zip",
-    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.21/ModCommandSwitcher-Dev-0.1.21.zip",
-    "LastUpdate": "1797101613"
+    "DownloadLinkInstall": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.22/ModCommandSwitcher-Dev-0.1.22.zip",
+    "DownloadLinkUpdate": "https://github.com/Ruthless2kxx/ModCommandSwitcher/releases/download/v0.1.22/ModCommandSwitcher-Dev-0.1.22.zip",
+    "LastUpdate": "1797107292"
   }
 ]

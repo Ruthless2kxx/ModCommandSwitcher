@@ -1078,7 +1078,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var fallbackCandidates = this.configuration.Groups
-            .Where(group => this.IsEmoteTarget(group) && group.EnableVanillaFallbackCommand)
+            .Where(group => !group.IndependentCommands && this.IsEmoteTarget(group) && group.EnableVanillaFallbackCommand)
             .SelectMany(group => this.GetNativeEmoteCommandsForGroup(group)
                 .Select(command => (Group: group, GameCommand: command)))
             .DistinctBy(candidate => (candidate.Group, candidate.GameCommand))
@@ -1176,19 +1176,64 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 return;
             }
 
-            if (!this.ApplyGroupSelection(group, target, collection.EffectiveCollection.Id, out var changed, out var error))
+            var independentCommands = group.IndependentCommands;
+            var toggleEnabledState = independentCommands
+                && target.ToggleEnabledOnCommand
+                && this.ModAffectsCustomization(target);
+            bool enabledAfter;
+            bool changed;
+            string error;
+            if (independentCommands)
             {
-                this.SetAction(error, warning: true);
-                return;
+                if (!this.ApplyIndependentMemberCommand(
+                        target,
+                        collection.EffectiveCollection.Id,
+                        toggleEnabledState,
+                        out enabledAfter,
+                        out changed,
+                        out error))
+                {
+                    this.SetAction(error, warning: true);
+                    return;
+                }
+            }
+            else
+            {
+                if (!this.ApplyGroupSelection(group, target, collection.EffectiveCollection.Id, out changed, out error))
+                {
+                    this.SetAction(error, warning: true);
+                    return;
+                }
+
+                enabledAfter = true;
             }
 
-            group.LastSelectedCollectionId = collection.EffectiveCollection.Id;
-            group.LastSelectedModDirectory = target.ModDirectory;
+            if (independentCommands)
+            {
+                // Independent commands use Penumbra's saved state directly;
+                // restoring a remembered group selection would override it.
+                group.LastSelectedCollectionId = null;
+                group.LastSelectedModDirectory = string.Empty;
+            }
+            else
+            {
+                group.LastSelectedCollectionId = collection.EffectiveCollection.Id;
+                group.LastSelectedModDirectory = target.ModDirectory;
+            }
+
             this.restoredSelectionsForCollections.Add(collection.EffectiveCollection.Id);
             this.SaveConfiguration();
             this.activeCollectionName = collection.EffectiveCollection.Name;
-            this.SetAction($"Switched to {target.ModName} in {group.Name}.");
-            this.RunGameCommandAfterSwitch(GetPostSwitchCommand(group, target), player, changed, target.GlamourerDesignId);
+            this.SetAction(independentCommands
+                ? toggleEnabledState
+                    ? $"{(enabledAfter ? "Enabled" : "Disabled")} {target.ModName} in {group.Name}."
+                    : $"Enabled {target.ModName} in {group.Name}."
+                : $"Switched to {target.ModName} in {group.Name}.");
+            this.RunGameCommandAfterSwitch(
+                independentCommands && !enabledAfter ? string.Empty : GetPostSwitchCommand(group, target),
+                player,
+                changed,
+                independentCommands && !enabledAfter ? null : target.GlamourerDesignId);
         }
         catch (Exception ex)
         {
@@ -1277,6 +1322,27 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private bool ApplyGroupSelection(SwitchGroup group, SwitchMember target, Guid collectionId, out bool changed, out string error)
         => this.ApplyGroupStates(group, member => member == target, collectionId, out changed, out error);
 
+    private bool ApplyIndependentMemberCommand(
+        SwitchMember target,
+        Guid collectionId,
+        bool toggleEnabledState,
+        out bool enabledAfter,
+        out bool changed,
+        out string error)
+    {
+        enabledAfter = false;
+        changed = false;
+        error = string.Empty;
+
+        if (!this.TryReadSwitchState(collectionId, target, false, out var currentState, out error))
+            return false;
+
+        enabledAfter = toggleEnabledState ? !currentState.CurrentEnabled : true;
+        var desiredState = currentState with { DesiredEnabled = enabledAfter };
+        changed = WillChangeAppearance(desiredState);
+        return ApplySwitchState(this, collectionId, desiredState, out error);
+    }
+
     private bool ApplyGroupDisabled(SwitchGroup group, Guid collectionId, out bool changed, out string error)
         => this.ApplyGroupStates(group, static _ => false, collectionId, out changed, out error);
 
@@ -1328,7 +1394,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var redrawNeeded = false;
         foreach (var group in this.configuration.Groups)
         {
-            if (group.LastSelectedCollectionId != collectionId || string.IsNullOrWhiteSpace(group.LastSelectedModDirectory))
+            if (group.IndependentCommands
+                || group.LastSelectedCollectionId != collectionId
+                || string.IsNullOrWhiteSpace(group.LastSelectedModDirectory))
                 continue;
 
             var selected = group.Members.FirstOrDefault(member =>
@@ -2488,7 +2556,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.SameLine();
         ImGui.TextUnformatted(group.Name);
         ImGui.Separator();
-        this.DrawEffectTargetPicker(group);
+        if (!group.IndependentCommands)
+            this.DrawEffectTargetPicker(group);
         this.DrawGroupGameCommand(group);
 
         this.DrawInstalledModPicker(group);
@@ -2525,8 +2594,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (this.GetEffectiveGroupMode(group) == GroupMode.Advanced)
             {
                 var afterSwitchCommand = member.AfterSwitchCommand;
+                var commandLabel = group.IndependentCommands ? "In-game command on enable" : "In-game command after switch";
+                var commandHint = group.IndependentCommands ? "Optional, e.g. /hum" : "Enter command...";
                 ImGui.SetNextItemWidth(420);
-                if (ImGui.InputTextWithHint("In-game command after switch", "Enter command...", ref afterSwitchCommand, 256))
+                if (ImGui.InputTextWithHint(commandLabel, commandHint, ref afterSwitchCommand, 256))
                 {
                     member.AfterSwitchCommand = afterSwitchCommand;
                     this.SaveConfiguration();
@@ -2550,6 +2621,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
             {
                 this.DrawGlamourerDesignLink(member);
                 ImGui.SameLine();
+            }
+
+            if (group.IndependentCommands && this.ModAffectsCustomization(member))
+            {
+                var toggleEnabledState = member.ToggleEnabledOnCommand;
+                if (ImGui.Checkbox("Toggle on/off##toggle-mod-state", ref toggleEnabledState))
+                {
+                    member.ToggleEnabledOnCommand = toggleEnabledState;
+                    this.SaveConfiguration();
+                }
+
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("This command flips only this mod's enabled state. Other group members stay unchanged.");
             }
 
             ImGui.SetCursorPosX(Math.Max(0f, ImGui.GetWindowContentRegionMax().X - ImGui.GetFrameHeight()));
@@ -2652,9 +2736,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void DrawGroupGameCommand(SwitchGroup group)
     {
-        ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, 150f), true, ImGuiWindowFlags.None);
+        const float panelHeight = 170f;
+        ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, panelHeight), true, ImGuiWindowFlags.None);
         var target = this.GetSelectedEffect(group);
-        if (this.IsEmoteTarget(group))
+        if (group.IndependentCommands)
+        {
+            ImGui.TextWrapped("Commands only affect their assigned mod. Other group members stay as they are, so this mode does not handle conflicts.");
+            ImGui.TextWrapped("Set an optional in-game command per mod to run after enabling it. Customisation mods can use the per-mod toggle to flip only that mod on or off.");
+        }
+        else if (this.IsEmoteTarget(group))
         {
             var nativeCommands = target?.NativeEmoteCommands ?? [];
             var nativeCommand = nativeCommands.FirstOrDefault();
@@ -2717,6 +2807,26 @@ public sealed unsafe class Plugin : IDalamudPlugin
         else
             ImGui.TextDisabled("Select an affected item to set this group's command behavior and import all mods affecting the selected item.");
 
+        var independentCommands = group.IndependentCommands;
+        var style = ImGui.GetStyle();
+        var checkboxLabel = "Independent commands";
+        var checkboxWidth = ImGui.GetFrameHeight() + style.ItemInnerSpacing.X + ImGui.CalcTextSize(checkboxLabel).X;
+        var checkboxX = Math.Max(0f, ImGui.GetWindowContentRegionMax().X - checkboxWidth);
+        var checkboxY = panelHeight - ImGui.GetFrameHeight() - style.WindowPadding.Y;
+        ImGui.SetCursorPos(new System.Numerics.Vector2(checkboxX, checkboxY));
+        if (ImGui.Checkbox($"{checkboxLabel}##independent-commands", ref independentCommands))
+        {
+            group.IndependentCommands = independentCommands;
+            if (independentCommands)
+            {
+                group.LastSelectedCollectionId = null;
+                group.LastSelectedModDirectory = string.Empty;
+            }
+
+            this.SaveConfiguration();
+            this.RebuildCommandHandlers();
+        }
+
         ImGui.EndChild();
     }
 
@@ -2737,7 +2847,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private GroupMode GetEffectiveGroupMode(SwitchGroup group)
-        => this.IsEmoteTarget(group) || this.IsMountTarget(group)
+        => !group.IndependentCommands && (this.IsEmoteTarget(group) || this.IsMountTarget(group))
             ? GroupMode.Emote
             : GroupMode.Advanced;
 
@@ -2813,6 +2923,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return string.Equals(effect?.TypeName, "Mount", StringComparison.OrdinalIgnoreCase)
             || group.SelectedEffectKey.EndsWith("(Mount)", StringComparison.OrdinalIgnoreCase);
     }
+
+    private bool ModAffectsCustomization(SwitchMember member)
+        => this.installedMods.FirstOrDefault(mod =>
+                string.Equals(mod.Directory, member.ModDirectory, StringComparison.OrdinalIgnoreCase))?.Effects
+            .Any(effect => effect.Key.StartsWith("Customization:", StringComparison.OrdinalIgnoreCase)
+                || effect.TypeName.Equals("Customization", StringComparison.OrdinalIgnoreCase)) == true;
 
     private string[] GetNativeEmoteCommandsForGroup(SwitchGroup group)
         => this.IsEmoteTarget(group) ? this.GetSelectedEffect(group)?.NativeEmoteCommands ?? [] : [];
@@ -3062,6 +3178,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private string GetPostSwitchCommand(SwitchGroup group, SwitchMember member)
     {
+        if (group.IndependentCommands)
+            return member.AfterSwitchCommand;
+
         if (this.IsEmoteTarget(group))
         {
             if (!group.RunSelectedEmoteAfterSwitch)
