@@ -72,7 +72,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private Hook<ShellCommandModule.Delegates.ExecuteCommandInner>? nativeCommandHook;
 
     private readonly Dictionary<SwitchMember, string> commandIssues = new();
+    private readonly Dictionary<StandaloneCommand, string> standaloneCommandIssues = new();
     private readonly Dictionary<string, SwitchMember> registeredCommands = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, StandaloneCommand> registeredStandaloneCommands = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, SwitchGroup> nativeGroupOffCommands = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<SwitchGroup, string> groupCommandIssues = new();
     private readonly HashSet<Guid> restoredSelectionsForCollections = [];
@@ -100,6 +102,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private Guid? pendingGlamourerDesignId;
     private nint pendingRedrawActor;
     private DateTime nextStatusRefresh;
+    private DateTime nextCommandHandlerRefresh;
+    private bool commandHandlerRefreshPending;
     private int selectedGroupIndex = -1;
     private int renameGroupIndex = -1;
     private bool uiVisible;
@@ -139,6 +143,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         foreach (var group in this.configuration.Groups)
         {
             group.Members ??= [];
+            group.StandaloneCommands ??= [];
             group.GameCommand ??= string.Empty;
             group.Mode ??= string.Empty;
             group.SelectedEffectKey ??= string.Empty;
@@ -388,9 +393,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void CleanupOnFrameworkThread()
     {
-        foreach (var command in this.registeredCommands.Keys.ToArray())
+        foreach (var command in this.registeredCommands.Keys.Concat(this.registeredStandaloneCommands.Keys).ToArray())
             this.commandManager.RemoveHandler(command);
         this.registeredCommands.Clear();
+        this.registeredStandaloneCommands.Clear();
         this.nativeCommandHook?.Dispose();
         this.nativeCommandHook = null;
         this.nativeGroupOffCommands.Clear();
@@ -931,6 +937,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void OnFrameworkUpdate(IFramework _)
     {
+        if (this.commandHandlerRefreshPending && DateTime.UtcNow >= this.nextCommandHandlerRefresh)
+            this.RebuildCommandHandlers();
+
         if (DateTime.UtcNow < this.nextStatusRefresh)
             return;
 
@@ -1014,66 +1023,104 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void RebuildCommandHandlers()
     {
-        foreach (var command in this.registeredCommands.Keys.ToArray())
+        this.commandHandlerRefreshPending = false;
+
+        foreach (var command in this.registeredCommands.Keys.Concat(this.registeredStandaloneCommands.Keys).ToArray())
             this.commandManager.RemoveHandler(command);
 
         this.registeredCommands.Clear();
+        this.registeredStandaloneCommands.Clear();
         this.nativeGroupOffCommands.Clear();
         this.commandIssues.Clear();
+        this.standaloneCommandIssues.Clear();
         this.groupCommandIssues.Clear();
 
-        var candidates = this.configuration.Groups
-            .SelectMany(group => group.Members)
-            .Select(member => (Member: member, Command: NormalizeCommand(member.Command)))
-            .Where(candidate => candidate.Command.Length > 0)
-            .ToArray();
+        var candidates = new List<(SwitchMember? Member, StandaloneCommand? Standalone, string Command)>();
+        foreach (var group in this.configuration.Groups)
+        {
+            candidates.AddRange(group.Members.Select(member =>
+                ((SwitchMember?)member, (StandaloneCommand?)null, NormalizeCommand(member.Command))));
+            candidates.AddRange(group.StandaloneCommands.Select(command =>
+                ((SwitchMember?)null, (StandaloneCommand?)command, NormalizeCommand(command.Command))));
+        }
+
+        candidates.RemoveAll(candidate => candidate.Command.Length == 0);
+
+        void SetCandidateIssue((SwitchMember? Member, StandaloneCommand? Standalone, string Command) candidate, string issue)
+        {
+            if (candidate.Member is { } member)
+                this.commandIssues[member] = issue;
+            if (candidate.Standalone is { } standalone)
+                this.standaloneCommandIssues[standalone] = issue;
+        }
 
         foreach (var duplicate in candidates.GroupBy(candidate => candidate.Command, StringComparer.OrdinalIgnoreCase)
                      .Where(group => group.Count() > 1))
         {
             foreach (var entry in duplicate)
-                this.commandIssues[entry.Member] = $"{duplicate.Key} is assigned to more than one mod.";
+                SetCandidateIssue(entry, $"{duplicate.Key} is assigned more than once.");
         }
 
-        foreach (var (member, command) in candidates)
+        foreach (var candidate in candidates)
         {
-            if (this.commandIssues.ContainsKey(member))
+            if (candidate.Member is { } member && this.commandIssues.ContainsKey(member)
+                || candidate.Standalone is { } standalone && this.standaloneCommandIssues.ContainsKey(standalone))
                 continue;
 
+            var command = candidate.Command;
             if (!IsValidCommand(command))
             {
-                this.commandIssues[member] = "Use one slash command, such as /pose2.";
+                SetCandidateIssue(candidate, "Use one slash command, such as /pose2.");
                 continue;
             }
 
+            if (candidate.Standalone is { } commandOnly
+                && !IsValidGameCommand(NormalizeCommand(commandOnly.GameCommand)))
+                continue;
+
             if (this.commandManager.Commands.Keys.Any(existing => string.Equals(existing, command, StringComparison.OrdinalIgnoreCase)))
             {
-                this.commandIssues[member] = $"{command} is already registered by the game or another plugin.";
+                SetCandidateIssue(candidate, $"{command} is already registered by the game or another plugin.");
                 continue;
             }
 
             try
             {
-                var added = this.commandManager.AddHandler(command, new CommandInfo((_, _) => this.Activate(member))
-                {
-                    HelpMessage = $"Switch to {member.ModName} in its configured group.",
-                    ShowInHelp = false,
-                });
+                var handler = candidate.Member is { } switchMember
+                    ? new CommandInfo((_, _) => this.Activate(switchMember))
+                    {
+                        HelpMessage = $"Switch to {switchMember.ModName} in its configured group.",
+                        ShowInHelp = false,
+                    }
+                    : new CommandInfo((_, _) => this.ExecuteStandaloneCommand(candidate.Standalone!))
+                    {
+                        HelpMessage = $"Run {candidate.Standalone!.GameCommand} without changing a mod.",
+                        ShowInHelp = false,
+                    };
+                var added = this.commandManager.AddHandler(command, handler);
                 if (added)
                 {
-                    this.registeredCommands.Add(command, member);
-                    this.log.Information("Registered switch command {Command} for {ModName}.", command, member.ModName);
+                    if (candidate.Member is { } registeredMember)
+                    {
+                        this.registeredCommands.Add(command, registeredMember);
+                        this.log.Information("Registered switch command {Command} for {ModName}.", command, registeredMember.ModName);
+                    }
+                    else
+                    {
+                        this.registeredStandaloneCommands.Add(command, candidate.Standalone!);
+                        this.log.Information("Registered command-only shortcut {Command} to run {GameCommand}.", command, candidate.Standalone!.GameCommand);
+                    }
                 }
                 else
                 {
-                    this.commandIssues[member] = $"Could not register {command}.";
-                    this.log.Warning("Could not register switch command {Command} for {ModName}.", command, member.ModName);
+                    SetCandidateIssue(candidate, $"Could not register {command}.");
+                    this.log.Warning("Could not register command {Command}.", command);
                 }
             }
             catch (Exception ex)
             {
-                this.commandIssues[member] = $"Could not register {command}: {ex.Message}";
-                this.log.Warning(ex, "Could not register switch command {Command} for {ModName}.", command, member.ModName);
+                SetCandidateIssue(candidate, $"Could not register {command}: {ex.Message}");
+                this.log.Warning(ex, "Could not register command {Command}.", command);
             }
         }
 
@@ -1106,7 +1153,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 continue;
             }
 
-            if (this.registeredCommands.Keys.Any(existing => string.Equals(existing, gameCommand, StringComparison.OrdinalIgnoreCase))
+            if (this.registeredCommands.Keys.Concat(this.registeredStandaloneCommands.Keys)
+                    .Any(existing => string.Equals(existing, gameCommand, StringComparison.OrdinalIgnoreCase))
                 || this.commandManager.Commands.Keys.Any(existing => string.Equals(existing, gameCommand, StringComparison.OrdinalIgnoreCase)))
             {
                 this.groupCommandIssues[group] = $"{gameCommand} is already registered by ModSwitcher or another plugin.";
@@ -1240,6 +1288,31 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.SetAction($"Switch failed: {ex.Message}", warning: true);
             this.log.Warning(ex, "Mod Command Switcher could not apply a switch command.");
         }
+    }
+
+    private void ExecuteStandaloneCommand(StandaloneCommand command)
+    {
+        if (!this.clientState.IsLoggedIn)
+        {
+            this.SetAction("Log in before running an in-game command.", warning: true);
+            return;
+        }
+
+        if (!this.configuration.Groups.Any(group => group.StandaloneCommands.Contains(command)))
+        {
+            this.SetAction("This command-only entry is no longer in a group.", warning: true);
+            return;
+        }
+
+        var gameCommand = NormalizeCommand(command.GameCommand);
+        if (!IsValidGameCommand(gameCommand))
+        {
+            this.SetAction("This shortcut does not have a command assigned yet.", warning: true);
+            return;
+        }
+
+        this.SetAction($"Running {gameCommand}.");
+        this.ExecuteGameCommand(gameCommand);
     }
 
     private void OnExecuteCommandInner(ShellCommandModule* shell, Utf8String* command, UIModule* uiModule)
@@ -1690,11 +1763,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var ui = UIModule.Instance();
             if (shell is null || ui is null)
             {
-                this.lastAction = "The mod switch applied, but the game command could not run.";
+                this.lastAction = "The in-game command could not run.";
                 return;
             }
 
-            using var gameCommand = new Utf8String(command);
+            using var gameCommand = new Utf8String(this.ResolveGlamourerDesignName(command));
             var previousBypassState = this.bypassNativeCommandHook;
             this.bypassNativeCommandHook = true;
             try
@@ -1708,9 +1781,52 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         catch (Exception ex)
         {
-            this.lastAction = $"The mod switch applied, but the game command failed: {ex.Message}";
+            this.lastAction = $"The in-game command failed: {ex.Message}";
             this.log.Warning(ex, "Could not execute optional game command {Command}.", command);
         }
+    }
+
+    private string ResolveGlamourerDesignName(string command)
+    {
+        var normalized = NormalizeCommand(command);
+        var commandEnd = normalized.IndexOfAny([' ', '\t']);
+        if (commandEnd < 0 || !string.Equals(normalized[..commandEnd], "/glamour", StringComparison.OrdinalIgnoreCase))
+            return command;
+
+        var argumentStart = commandEnd;
+        while (argumentStart < normalized.Length && char.IsWhiteSpace(normalized[argumentStart]))
+            ++argumentStart;
+        var argumentEnd = argumentStart;
+        while (argumentEnd < normalized.Length && !char.IsWhiteSpace(normalized[argumentEnd]))
+            ++argumentEnd;
+        if (!string.Equals(normalized[argumentStart..argumentEnd], "apply", StringComparison.OrdinalIgnoreCase))
+            return command;
+
+        var designStart = argumentEnd;
+        while (designStart < normalized.Length && char.IsWhiteSpace(normalized[designStart]))
+            ++designStart;
+        var separator = normalized.IndexOf('|', designStart);
+        if (separator < 0)
+            return command;
+
+        var designName = normalized[designStart..separator].Trim();
+        if (designName.Length >= 2
+            && designName[0] == designName[^1]
+            && designName[0] is '\'' or '"')
+            designName = designName[1..^1];
+
+        // Glamourer reserves names beginning with "Random" for random-design filters.
+        // Use the saved design's ID when a real design has that name, so the command
+        // resolves to the intended design instead of treating its name as a filter.
+        if (!designName.StartsWith("Random ", StringComparison.OrdinalIgnoreCase))
+            return command;
+
+        var match = this.glamourerDesigns.FirstOrDefault(design =>
+            string.Equals(design.Value, designName, StringComparison.OrdinalIgnoreCase));
+        if (match.Key == Guid.Empty)
+            return command;
+
+        return normalized[..designStart] + match.Key + normalized[separator..];
     }
 
     private void ClearOwnedTemporarySettings()
@@ -1781,7 +1897,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (ImGui.Button(supportButtonLabel))
                 Dalamud.Utility.Util.OpenLink("https://ko-fi.com/ruthless2kxx");
 
-            ImGui.TextDisabled($"{this.registeredCommands.Count} switch commands registered · {this.lastAction}");
+            ImGui.TextDisabled($"{this.registeredCommands.Count + this.registeredStandaloneCommands.Count} commands registered · {this.lastAction}");
             ImGui.Separator();
 
             var available = ImGui.GetContentRegionAvail();
@@ -2563,7 +2679,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.DrawInstalledModPicker(group);
         ImGui.Separator();
 
-        if (group.Members.Count == 0)
+        if (group.Members.Count == 0 && group.StandaloneCommands.Count == 0)
             ImGui.TextDisabled("No mods in this group yet.");
 
         foreach (var member in group.Members.ToArray())
@@ -2658,7 +2774,74 @@ public sealed unsafe class Plugin : IDalamudPlugin
             ImGui.PopID();
         }
 
+        this.DrawStandaloneCommands(group);
         ImGui.Separator();
+    }
+
+    private void DrawStandaloneCommands(SwitchGroup group)
+    {
+        if (!group.IndependentCommands && group.StandaloneCommands.Count == 0)
+            return;
+
+        ImGui.Separator();
+        ImGui.TextDisabled("COMMAND SHORTCUTS");
+
+        ImGui.TextDisabled("Runs a game or plugin command without changing a mod.");
+        if (!group.IndependentCommands && group.StandaloneCommands.Count > 0)
+            ImGui.TextDisabled("Turn on Independent commands to add more command-only entries.");
+
+        for (var index = 0; index < group.StandaloneCommands.Count; ++index)
+        {
+            var entry = group.StandaloneCommands[index];
+            ImGui.PushID("command-only-entry");
+            ImGui.PushID(index);
+
+            var command = entry.Command;
+            ImGui.SetNextItemWidth(260);
+            if (ImGui.InputTextWithHint("Command", "e.g. /sing", ref command, 64))
+            {
+                entry.Command = command;
+                this.SaveConfiguration();
+                this.ScheduleCommandHandlerRefresh();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                entry.Command = NormalizeCommand(entry.Command);
+                this.SaveConfiguration();
+                this.RebuildCommandHandlers();
+            }
+
+            if (this.standaloneCommandIssues.TryGetValue(entry, out var issue))
+                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
+
+            var gameCommand = entry.GameCommand;
+            ImGui.SetNextItemWidth(520);
+            if (ImGui.InputTextWithHint("Command to run", "e.g. /glamour apply Outfit | <me>", ref gameCommand, 1024))
+            {
+                entry.GameCommand = gameCommand;
+                this.SaveConfiguration();
+                this.ScheduleCommandHandlerRefresh();
+            }
+
+            if (ImGui.IsItemDeactivatedAfterEdit())
+            {
+                entry.GameCommand = NormalizeCommand(entry.GameCommand);
+                this.SaveConfiguration();
+                this.RebuildCommandHandlers();
+            }
+
+            ImGui.SetCursorPosX(Math.Max(0f, ImGui.GetWindowContentRegionMax().X - ImGui.GetFrameHeight()));
+            if (DrawNavigationIconButton(FontAwesomeIcon.Trash, "Remove this command-only entry."))
+            {
+                group.StandaloneCommands.Remove(entry);
+                this.SaveConfiguration();
+                this.RebuildCommandHandlers();
+            }
+
+            ImGui.PopID();
+            ImGui.PopID();
+        }
     }
 
     private bool CanLinkGlamourerDesign(SwitchMember _) => this.glamourerStatus == "Connected";
@@ -2743,6 +2926,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             ImGui.TextWrapped("Commands only affect their assigned mod. Other group members stay as they are, so this mode does not handle conflicts.");
             ImGui.TextWrapped("Set an optional in-game command per mod to run after enabling it. Customisation mods can use the per-mod toggle to flip only that mod on or off.");
+            ImGui.TextWrapped("Use Add command beside Add mod to create a shortcut that runs a game or plugin command without changing a mod.");
         }
         else if (this.IsEmoteTarget(group))
         {
@@ -3107,7 +3291,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.TextUnformatted("Add mod");
         ImGui.SameLine();
         var rowWidth = ImGui.GetContentRegionAvail().X;
-        var pickerWidth = Math.Clamp(rowWidth - 110f, 250f, 560f);
+        var pickerWidth = Math.Clamp(rowWidth - (group.IndependentCommands ? 235f : 110f), 250f, 560f);
         ImGui.SetNextItemWidth(pickerWidth);
         ImGui.SetNextWindowSizeConstraints(new System.Numerics.Vector2(280f, 0), new System.Numerics.Vector2(720f, 480f));
         if (ImGui.BeginCombo("##mod-picker", preview))
@@ -3158,6 +3342,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.RebuildCommandHandlers();
         }
 
+        if (group.IndependentCommands)
+        {
+            ImGui.SameLine();
+            if (ImGui.Button("Add command##add-command-only"))
+            {
+                group.StandaloneCommands.Add(new StandaloneCommand());
+                this.SaveConfiguration();
+                this.RebuildCommandHandlers();
+            }
+        }
+
         if (this.installedMods.Count == 0)
             ImGui.TextDisabled("No installed mods were returned by Penumbra.");
         else if (availableMods.Length == 0)
@@ -3166,6 +3361,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void SaveConfiguration()
         => this.pluginInterface.SavePluginConfig(this.configuration);
+
+    private void ScheduleCommandHandlerRefresh()
+    {
+        this.commandHandlerRefreshPending = true;
+        this.nextCommandHandlerRefresh = DateTime.UtcNow.AddMilliseconds(250);
+    }
 
     private static string NormalizeCommand(string command)
     {

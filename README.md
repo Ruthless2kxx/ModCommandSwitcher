@@ -22,6 +22,8 @@ Every mod keeps its own switch command, regardless of target type.
 
 Groups can instead use **Independent commands**. This hides the affected-item picker and makes each command affect only its assigned mod; other group members stay as they are. This mode does not handle conflicts. In this mode, each mod can have an optional in-game command that runs when enabled. Mods affecting customisation can also have a per-mod **Toggle on/off** checkbox.
 
+Independent-command groups can also contain command-only shortcuts. Give a shortcut its own alias, such as `/sing`, and set the command it should run, such as `/glamour apply Outfit | <me>`. These shortcuts run game or plugin commands without changing any mods.
+
 ## Glamourer designs
 
 When Glamourer is available, you can link a design to a group member. Running that member's switch command applies the linked design after the mod switch and any necessary redraw. Applying a design directly in Glamourer does not switch Mod Command Switcher group members.
@@ -34,6 +36,7 @@ When Glamourer is available, you can link a design to a group member. Running th
 - Optionally run the selected mount's summon command after switching.
 - Use optional per-mod follow-up commands for other effect types.
 - Use **Independent commands** for groups whose mods should remain enabled separately; optionally toggle customisation mods on and off individually.
+- Add command-only shortcuts in Independent-command groups to run longer game or plugin commands without switching mods.
 - Link Glamourer designs to mod switch commands.
 - Groups start at the top level; folders are optional. Create nested folders and organize them with drag and drop.
 - Switch between makeup and other appearance mods using manually configured groups.

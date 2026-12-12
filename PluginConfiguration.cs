@@ -52,6 +52,15 @@ public sealed class SwitchGroup
     public string LastSelectedModDirectory { get; set; } = string.Empty;
 
     public List<SwitchMember> Members { get; set; } = [];
+
+    public List<StandaloneCommand> StandaloneCommands { get; set; } = [];
+}
+
+public sealed class StandaloneCommand
+{
+    public string Command { get; set; } = string.Empty;
+
+    public string GameCommand { get; set; } = string.Empty;
 }
 
 public sealed class SwitchMember
