@@ -8,6 +8,9 @@ using Dalamud.Interface;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using Dalamud.Bindings.ImGui;
+using Glamourer.Api.Enums;
+using Glamourer.Api.IpcSubscribers;
+using Newtonsoft.Json.Linq;
 using FFXIVClientStructs.FFXIV.Client.System.String;
 using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Shell;
@@ -19,8 +22,22 @@ namespace ModCommandSwitcher;
 
 public sealed unsafe class Plugin : IDalamudPlugin
 {
+    private enum GroupBehavior
+    {
+        SwitchOnly,
+        SharedCommand,
+        PerModCommand,
+    }
+
+    private enum GroupMode
+    {
+        Emote,
+        Advanced,
+    }
+
     private const string WindowCommand = "/modswitch";
     private const int TemporaryKey = unchecked((int)0xD4C533A1);
+    private const double MinimumGlamourerDesignMatch = 0.75;
     private static readonly TimeSpan StatusRefreshInterval = TimeSpan.FromSeconds(2);
     private readonly IDalamudPluginInterface pluginInterface;
     private readonly ICommandManager commandManager;
@@ -45,6 +62,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly TrySetModSettings setModSettings;
     private readonly RedrawObject redrawObject;
     private readonly IDisposable redrawnSubscriber;
+    private readonly GetDesignList getGlamourerDesignList;
+    private readonly GetDesignJObject getGlamourerDesign;
+    private readonly GetState getGlamourerState;
+    private readonly ApplyDesign applyGlamourerDesign;
+    private IDisposable? glamourerFinalizedSubscriber;
     private Hook<ShellCommandModule.Delegates.ExecuteCommandInner>? nativeCommandHook;
 
     private readonly Dictionary<SwitchMember, string> commandIssues = new();
@@ -53,9 +75,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly Dictionary<SwitchGroup, string> groupCommandIssues = new();
     private readonly HashSet<Guid> restoredSelectionsForCollections = [];
     private List<InstalledMod> installedMods = [];
+    private List<string> installedEffects = [];
+    private List<KeyValuePair<Guid, string>> glamourerDesigns = [];
+    private string glamourerStatus = "Not connected";
+    private string glamourerDesignSearch = string.Empty;
     private string groupFilter = string.Empty;
     private string modSearch = string.Empty;
     private string selectedModDirectory = string.Empty;
+    private string effectSearch = string.Empty;
+    private string selectedEffectKey = string.Empty;
     private string activeCollectionName = "Not logged in";
     private string apiStatus = "Checking Penumbra...";
     private string lastAction = "No command has run yet.";
@@ -69,6 +97,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private string renameDraft = string.Empty;
     private string renameError = string.Empty;
     private string pendingGameCommand = string.Empty;
+    private Guid? pendingGlamourerDesignId;
     private nint pendingRedrawActor;
     private DateTime nextStatusRefresh;
     private int selectedGroupIndex = -1;
@@ -106,11 +135,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var configurationVersion = this.configuration.Version;
-        var migratedConfiguration = configurationVersion < 12;
+        var migratedConfiguration = configurationVersion < 16;
         foreach (var group in this.configuration.Groups)
         {
             group.Members ??= [];
             group.GameCommand ??= string.Empty;
+            group.Mode ??= string.Empty;
             if (configurationVersion < 11)
             {
                 group.UsePerModCommands = string.Equals(group.CommandType, "Gear", StringComparison.OrdinalIgnoreCase)
@@ -138,6 +168,61 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         member.GameCommand = string.Empty;
                 }
             }
+
+            if (configurationVersion < 14)
+            {
+                group.SwitchBehavior = group.UsePerModCommands
+                    ? nameof(GroupBehavior.PerModCommand)
+                    : NormalizeCommand(group.GameCommand).Length > 0
+                        ? nameof(GroupBehavior.SharedCommand)
+                        : nameof(GroupBehavior.SwitchOnly);
+                migratedConfiguration = true;
+            }
+
+            if (configurationVersion < 15)
+            {
+                switch (group.SwitchBehavior)
+                {
+                    case nameof(GroupBehavior.SharedCommand):
+                        group.UsePerModCommands = false;
+                        break;
+                    case nameof(GroupBehavior.PerModCommand):
+                        group.UsePerModCommands = true;
+                        break;
+                    default:
+                        group.UsePerModCommands = false;
+                        group.GameCommand = string.Empty;
+                        group.EnableVanillaFallbackCommand = false;
+                        break;
+                }
+
+                group.SwitchBehavior = string.Empty;
+                migratedConfiguration = true;
+            }
+
+            if (configurationVersion < 16)
+            {
+                group.Mode = group.UsePerModCommands
+                    ? nameof(GroupMode.Advanced)
+                    : nameof(GroupMode.Emote);
+                migratedConfiguration = true;
+            }
+            else if (configurationVersion < 17 && string.Equals(group.Mode, "Basic", StringComparison.OrdinalIgnoreCase))
+            {
+                // Basic mode ignored these fields. Clear them when migrating so
+                // the new Emote default does not unexpectedly run an old command.
+                group.Mode = nameof(GroupMode.Emote);
+                group.GameCommand = string.Empty;
+                group.EnableVanillaFallbackCommand = false;
+                migratedConfiguration = true;
+            }
+            else if (!Enum.TryParse<GroupMode>(group.Mode, true, out _))
+            {
+                group.Mode = nameof(GroupMode.Emote);
+                migratedConfiguration = true;
+            }
+
+            group.UsePerModCommands = GetGroupMode(group) == GroupMode.Advanced;
 
             foreach (var member in group.Members)
                 member.AfterSwitchCommand ??= string.Empty;
@@ -201,7 +286,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         migratedConfiguration |= folderParents.Count != this.configuration.FolderParents.Count;
         this.configuration.FolderParents = folderParents;
-        this.configuration.Version = 12;
+        this.configuration.Version = 17;
         if (migratedConfiguration)
             this.pluginInterface.SavePluginConfig(this.configuration);
 
@@ -218,6 +303,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.setModSettings = new TrySetModSettings(pluginInterface);
         this.redrawObject = new RedrawObject(pluginInterface);
         this.redrawnSubscriber = GameObjectRedrawn.Subscriber(pluginInterface, this.OnGameObjectRedrawn);
+        this.getGlamourerDesignList = new GetDesignList(pluginInterface);
+        this.getGlamourerDesign = new GetDesignJObject(pluginInterface);
+        this.getGlamourerState = new GetState(pluginInterface);
+        this.applyGlamourerDesign = new ApplyDesign(pluginInterface);
 
         this.uiBuilder.Draw += this.DrawUi;
         this.uiBuilder.OpenConfigUi += this.OpenWindow;
@@ -240,8 +329,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.uiBuilder.OpenConfigUi -= this.OpenWindow;
         this.uiBuilder.OpenMainUi -= this.OpenWindow;
         this.redrawnSubscriber.Dispose();
+        this.glamourerFinalizedSubscriber?.Dispose();
 
         this.pendingGameCommand = string.Empty;
+        this.pendingGlamourerDesignId = null;
         this.pendingRedrawActor = 0;
         if (this.framework.IsInFrameworkUpdateThread)
             this.CleanupOnFrameworkThread();
@@ -261,6 +352,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         this.ClearOwnedTemporarySettings();
         this.RebuildCommandHandlers();
         this.RefreshRuntimeStatus();
+        this.RefreshGlamourerIntegration();
     }
 
     private void CleanupOnFrameworkThread()
@@ -285,10 +377,486 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (!this.uiVisible)
         {
             this.RefreshInstalledMods();
+            this.RefreshGlamourerIntegration();
             this.lastAction = "Installed mods and effects refreshed.";
         }
 
         this.uiVisible = true;
+    }
+
+    private void RefreshGlamourerIntegration()
+    {
+        try
+        {
+            this.glamourerDesigns = this.getGlamourerDesignList.Invoke()
+                .OrderBy(entry => entry.Value, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            this.glamourerStatus = "Connected";
+        }
+        catch (Exception ex)
+        {
+            this.glamourerDesigns = [];
+            this.glamourerStatus = "Unavailable";
+            this.log.Debug(ex, "Glamourer design links are unavailable until Glamourer is loaded.");
+        }
+
+        if (this.glamourerFinalizedSubscriber is not null)
+            return;
+
+        try
+        {
+            this.glamourerFinalizedSubscriber = StateFinalized.Subscriber(
+                this.pluginInterface,
+                this.OnGlamourerStateFinalized);
+        }
+        catch (Exception ex)
+        {
+            this.glamourerStatus = "Unavailable";
+            this.log.Debug(ex, "Could not subscribe to Glamourer design events.");
+        }
+    }
+
+    private void OnGlamourerStateFinalized(nint actor, StateFinalizationType type)
+    {
+        if (this.disposed
+            || !this.configuration.EnableGlamourerToModSwitching
+            || (type != StateFinalizationType.DesignApplied
+                && type != StateFinalizationType.ReapplyAutomation
+                && type != StateFinalizationType.Gearset))
+            return;
+
+        this.lastAction = $"Glamourer updated appearance ({type}); checking linked mods...";
+        this.log.Information("Received Glamourer {FinalizationType} event for actor {ActorAddress}.", type, actor);
+        // Glamourer raises this event while finalizing its state. RunOnFrameworkThread
+        // executes immediately when already on that thread, so defer the read until
+        // the next tick to avoid comparing against the previous character state.
+        _ = this.framework.RunOnTick(() => this.OnGlamourerDesignApplied(actor, type), delayTicks: 2);
+    }
+
+    private void OnGlamourerDesignApplied(nint actor, StateFinalizationType type)
+    {
+        if (this.disposed)
+            return;
+
+        if (!this.clientState.IsLoggedIn || this.objectTable.LocalPlayer is not { } player)
+        {
+            this.lastAction = $"Glamourer updated appearance ({type}), but no logged-in local character was available.";
+            this.log.Information("Ignored Glamourer {FinalizationType} because no local player was available.", type);
+            return;
+        }
+
+        // Glamourer documents the actor pointer as optional. If it is unavailable,
+        // the applied design can still be checked against the local player's state.
+        if (actor != 0 && player.Address != actor)
+        {
+            this.lastAction = $"Glamourer updated another actor ({type}); Mod Switcher only changes your local character.";
+            this.log.Information("Ignored Glamourer {FinalizationType} for a non-local actor.", type);
+            return;
+        }
+
+        var linkedMembers = this.configuration.Groups
+            .SelectMany(group => group.Members.Select(member => (Group: group, Member: member)))
+            .Where(link => link.Member.GlamourerDesignId is not null)
+            .ToArray();
+        if (linkedMembers.Length == 0)
+        {
+            this.lastAction = $"Glamourer updated appearance ({type}); no Mod Switcher design links are configured.";
+            this.log.Information("Glamourer {FinalizationType} occurred, but Mod Switcher has no linked designs.", type);
+            return;
+        }
+
+        try
+        {
+            var (stateResult, currentState) = this.getGlamourerState.Invoke(player.ObjectIndex, 0);
+            if (stateResult != GlamourerApiEc.Success || currentState is null)
+            {
+                this.SetAction($"Glamourer design applied, but its current character state could not be read ({stateResult}).", warning: true);
+                return;
+            }
+
+            // Refresh the per-mod changed-item metadata so the match is based on
+            // the gear slots and game item IDs each linked mod actually affects.
+            this.RefreshInstalledMods();
+            var candidates = new List<(Guid Id, JObject Design, List<(SwitchGroup Group, SwitchMember Member, string Evidence)> Matches, int Matched, int Total, string Mismatch)>();
+            var linkDiagnostics = new List<string>();
+            foreach (var designLinks in linkedMembers.GroupBy(link => link.Member.GlamourerDesignId!.Value))
+            {
+                var designId = designLinks.Key;
+                try
+                {
+                    var design = this.getGlamourerDesign.Invoke(designId);
+                    if (design is null)
+                    {
+                        linkDiagnostics.Add($"{this.GetGlamourerDesignName(designId)}: design data unavailable");
+                        continue;
+                    }
+
+                    var matchingMembers = new List<(SwitchGroup Group, SwitchMember Member, string Evidence)>();
+                    foreach (var link in designLinks)
+                    {
+                        if (this.TryMatchLinkedModToDesign(link.Member, design, currentState, out var evidence, out var reason))
+                            matchingMembers.Add((link.Group, link.Member, evidence));
+                        else
+                            linkDiagnostics.Add($"{link.Member.ModName}: {reason}");
+                    }
+
+                    if (matchingMembers.Count == 0)
+                        continue;
+
+                    var (matched, total, mismatch) = ScoreDesignState(design, currentState);
+                    candidates.Add((designId, design, matchingMembers, matched, total, mismatch));
+                }
+                catch (Exception ex)
+                {
+                    this.log.Debug(ex, "Could not compare linked Glamourer design {DesignId}.", designId);
+                }
+            }
+
+            if (candidates.Count == 0)
+            {
+                this.lastAction = linkDiagnostics.Count == 0
+                    ? $"Glamourer updated appearance ({type}); no linked mod matched the applied design state."
+                    : $"Glamourer updated appearance ({type}); no linked mod matched its affected item or appearance state. {string.Join("; ", linkDiagnostics.Distinct().Take(3))}";
+                this.log.Information("{Status}", this.lastAction);
+                return;
+            }
+
+            var rankedCandidates = candidates
+                .OrderByDescending(candidate => GetDesignScore(candidate.Matched, candidate.Total))
+                .ToArray();
+            if (rankedCandidates.Length > 1
+                && Math.Abs(GetDesignScore(rankedCandidates[0].Matched, rankedCandidates[0].Total)
+                    - GetDesignScore(rankedCandidates[1].Matched, rankedCandidates[1].Total)) < 0.001)
+            {
+                var ambiguousDesigns = rankedCandidates
+                    .TakeWhile(candidate => Math.Abs(GetDesignScore(candidate.Matched, candidate.Total)
+                        - GetDesignScore(rankedCandidates[0].Matched, rankedCandidates[0].Total)) < 0.001)
+                    .Select(candidate => this.GetGlamourerDesignName(candidate.Id));
+                this.lastAction = $"Glamourer updated appearance ({type}); linked designs share the same affected item and cannot be distinguished safely: {string.Join(", ", ambiguousDesigns)}.";
+                this.log.Information("{Status}", this.lastAction);
+                return;
+            }
+
+            var matchedCandidate = rankedCandidates[0];
+            var matchedCandidateScore = GetDesignScore(matchedCandidate.Matched, matchedCandidate.Total);
+            if (matchedCandidateScore < MinimumGlamourerDesignMatch)
+            {
+                this.lastAction = $"The linked item slot matched ({matchedCandidate.Matches[0].Evidence}), but only {matchedCandidateScore:P0} of the design state matched. No mods changed; first difference: {matchedCandidate.Mismatch}.";
+                this.log.Information("{Status}", this.lastAction);
+                return;
+            }
+
+            var collection = this.getCollectionForObject.Invoke(player.ObjectIndex);
+            if (!collection.ObjectValid)
+            {
+                this.lastAction = "Glamourer design matched, but Penumbra could not resolve the active character collection.";
+                this.log.Warning("Glamourer applied a linked design, but Penumbra could not resolve the active character collection.");
+                return;
+            }
+
+            var changed = false;
+            var switchedGroups = new List<string>();
+            var skippedGroups = new List<string>();
+            foreach (var groupMatches in matchedCandidate.Matches.GroupBy(match => match.Group))
+            {
+                var group = groupMatches.Key;
+                var selectedMembers = groupMatches.Select(match => match.Member).Distinct().ToArray();
+                if (selectedMembers.Length != 1)
+                {
+                    skippedGroups.Add(group.Name);
+                    this.log.Warning("Multiple linked mods in group {GroupName} match the same Glamourer design; leaving that group unchanged.", group.Name);
+                    continue;
+                }
+
+                var selectedMember = selectedMembers[0];
+                if (!this.ApplyGroupStates(group, member => ReferenceEquals(member, selectedMember), collection.EffectiveCollection.Id, out var groupChanged, out var error))
+                {
+                    this.lastAction = $"Glamourer design matched, but switching {group.Name} failed: {error}";
+                    this.log.Warning("Could not activate the linked mod for Glamourer design in group {GroupName}: {Error}", group.Name, error);
+                    continue;
+                }
+
+                changed |= groupChanged;
+                switchedGroups.Add(group.Name);
+            }
+
+            if (switchedGroups.Count == 0)
+            {
+                this.lastAction = skippedGroups.Count > 0
+                    ? $"Glamourer design matched, but multiple linked mods in {string.Join(", ", skippedGroups)} matched the same affected item; those groups were left unchanged."
+                    : "Glamourer design matched an affected item, but no linked group could be switched.";
+                return;
+            }
+
+            this.activeCollectionName = collection.EffectiveCollection.Name;
+            var selectedModNames = matchedCandidate.Matches
+                .Where(match => switchedGroups.Contains(match.Group.Name, StringComparer.Ordinal))
+                .Select(match => match.Member.ModName)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            this.lastAction = $"Applied {string.Join(", ", selectedModNames)} from the linked Glamourer design in {string.Join(", ", switchedGroups)}.";
+            if (skippedGroups.Count > 0)
+                this.lastAction += $" Left {string.Join(", ", skippedGroups)} unchanged because multiple linked mods matched.";
+            if (changed)
+                this.RequestRedraw(player);
+            this.log.Information("{Status}", this.lastAction);
+        }
+        catch (Exception ex)
+        {
+            this.lastAction = $"Glamourer design switch failed: {ex.Message}";
+            this.log.Warning(ex, "Could not switch linked mods after a Glamourer design was applied.");
+        }
+    }
+
+    private bool TryMatchLinkedModToDesign(
+        SwitchMember member,
+        JObject design,
+        JObject state,
+        out string evidence,
+        out string reason)
+    {
+        evidence = string.Empty;
+        var mod = this.installedMods.FirstOrDefault(installed =>
+            string.Equals(installed.Directory, member.ModDirectory, StringComparison.OrdinalIgnoreCase));
+        var targets = mod?.Effects
+            .Where(effect => effect.GlamourerSlots.Length > 0 && effect.GlamourerItemId is > 0)
+            .ToArray();
+        if (targets is null or { Length: 0 })
+        {
+            var (matched, total, _) = ScoreDesignState(design, state);
+            if (total > 0 && matched == total)
+            {
+                evidence = $"exact Glamourer state ({matched}/{total} fields)";
+                reason = string.Empty;
+                return true;
+            }
+
+            reason = total == 0
+                ? "the design has no applied appearance fields that can be matched"
+                : $"the mod has no detectable gear item and the design state is not an exact match ({matched}/{total} fields)";
+            return false;
+        }
+
+        var firstMismatch = string.Empty;
+        foreach (var target in targets)
+        {
+            foreach (var slot in target.GlamourerSlots)
+            {
+                var designItemId = GetDesignItemId(design, slot);
+                var stateItemId = GetStateItemId(state, slot);
+                if (designItemId == target.GlamourerItemId && stateItemId == designItemId)
+                {
+                    evidence = $"{slot} item {designItemId}";
+                    reason = string.Empty;
+                    return true;
+                }
+
+                if (firstMismatch.Length == 0)
+                {
+                    var designValue = designItemId?.ToString(CultureInfo.InvariantCulture) ?? "<not applied>";
+                    var stateValue = stateItemId?.ToString(CultureInfo.InvariantCulture) ?? "<unavailable>";
+                    firstMismatch = $"{slot}: design {designValue}, current {stateValue}, mod target {target.GlamourerItemId}";
+                }
+            }
+        }
+
+        reason = firstMismatch.Length == 0 ? "no applied changed-item slot was present in the design" : firstMismatch;
+        return false;
+    }
+
+    private static (int Matched, int Total, string FirstMismatch) ScoreDesignState(JObject design, JObject state)
+    {
+        var matched = 0;
+        var total = 0;
+        var firstMismatch = string.Empty;
+        if (design["Equipment"] is JObject designEquipment && state["Equipment"] is JObject stateEquipment)
+        {
+            string[] equipmentSlots = ["MainHand", "OffHand", "Head", "Body", "Hands", "Legs", "Feet", "Ears", "Neck", "Wrists", "RFinger", "LFinger"];
+            foreach (var slotName in equipmentSlots)
+            {
+                if (designEquipment[slotName] is not JObject designSlot || designSlot["Apply"]?.Value<bool>() != true)
+                    continue;
+
+                var stateSlot = stateEquipment[slotName] as JObject;
+                CompareAppliedValue(designSlot["ItemId"], stateSlot?["ItemId"], $"Equipment.{slotName}.ItemId", ref matched, ref total, ref firstMismatch);
+                if (designSlot["ApplyStain"]?.Value<bool>() != true)
+                    continue;
+                foreach (var stainName in new[] { "Stain", "Stain2" })
+                    if (designSlot[stainName] is { } designStain)
+                        CompareAppliedValue(designStain, stateSlot?[stainName], $"Equipment.{slotName}.{stainName}", ref matched, ref total, ref firstMismatch);
+            }
+        }
+
+        if (design["Bonus"] is JObject designBonus && state["Bonus"] is JObject stateBonus)
+        {
+            foreach (var (slotName, designSlotToken) in designBonus)
+            {
+                if (designSlotToken is not JObject designSlot || designSlot["Apply"]?.Value<bool>() != true)
+                    continue;
+
+                var stateSlot = stateBonus[slotName] as JObject;
+                CompareAppliedValue(designSlot["BonusId"], stateSlot?["BonusId"], $"Bonus.{slotName}.BonusId", ref matched, ref total, ref firstMismatch);
+            }
+        }
+
+        if (design["Customize"] is JObject designCustomize && state["Customize"] is JObject stateCustomize)
+        {
+            foreach (var (customizeName, designValueToken) in designCustomize)
+            {
+                if (designValueToken is not JObject designValue || designValue["Apply"]?.Value<bool>() != true)
+                    continue;
+
+                var stateValue = stateCustomize[customizeName] as JObject;
+                CompareAppliedValue(designValue["Value"], stateValue?["Value"], $"Customize.{customizeName}.Value", ref matched, ref total, ref firstMismatch);
+            }
+        }
+
+        return (matched, total, firstMismatch.Length == 0 ? "all applied values matched" : firstMismatch);
+    }
+
+    private static double GetDesignScore(int matched, int total)
+        => total > 0 ? (double)matched / total : 0;
+
+    private static void CompareAppliedValue(
+        JToken? expected,
+        JToken? actual,
+        string label,
+        ref int matched,
+        ref int total,
+        ref string firstMismatch)
+    {
+        total++;
+        if (expected is not null && actual is not null && JToken.DeepEquals(expected, actual))
+        {
+            matched++;
+            return;
+        }
+
+        if (firstMismatch.Length == 0)
+        {
+            var expectedValue = expected?.ToString(Newtonsoft.Json.Formatting.None) ?? "<missing>";
+            var actualValue = actual?.ToString(Newtonsoft.Json.Formatting.None) ?? "<missing>";
+            firstMismatch = $"{label} (design {expectedValue}, current {actualValue})";
+        }
+    }
+
+    private string GetGlamourerDesignName(Guid designId)
+        => this.glamourerDesigns.FirstOrDefault(entry => entry.Key == designId).Value ?? designId.ToString()[..8];
+
+    private static ulong? GetDesignItemId(JObject design, string slot)
+    {
+        var (section, slotName) = SplitGlamourerSlot(slot);
+        if (section is null || design[section] is not JObject slots || slots[slotName] is not JObject slotData
+            || slotData["Apply"]?.Value<bool>() != true)
+            return null;
+
+        return ReadTokenUInt64(slotData[section == "Bonus" ? "BonusId" : "ItemId"]);
+    }
+
+    private static ulong? GetStateItemId(JObject state, string slot)
+    {
+        var (section, slotName) = SplitGlamourerSlot(slot);
+        if (section is null || state[section] is not JObject slots || slots[slotName] is not JObject slotData)
+            return null;
+
+        return ReadTokenUInt64(slotData[section == "Bonus" ? "BonusId" : "ItemId"]);
+    }
+
+    private static (string? Section, string Slot) SplitGlamourerSlot(string slot)
+    {
+        var separator = slot.IndexOf('.');
+        return separator <= 0
+            ? (null, string.Empty)
+            : (slot[..separator], slot[(separator + 1)..]);
+    }
+
+    private static ChangedEffect CreateChangedEffect(string key, object? data)
+    {
+        var typeName = ReadRuntimeMember(data, "Type")?.ToString();
+        if (typeName is null && data is JObject json)
+            typeName = json["Type"]?.ToString();
+
+        var slots = GetGlamourerSlots(typeName);
+        var idWrapper = ReadRuntimeMember(data, "Id");
+        var itemIdWrapper = ReadRuntimeMember(data, "ItemId");
+        var itemIdValue = slots.Contains("Bonus.Glasses", StringComparer.Ordinal)
+            ? ReadRuntimeMember(idWrapper, "Id")
+            : ReadRuntimeMember(itemIdWrapper, "Id");
+        return new ChangedEffect(key, slots, TryConvertUInt64(itemIdValue));
+    }
+
+    private static string[] GetGlamourerSlots(string? typeName)
+    {
+        if (typeName is null)
+            return [];
+
+        var type = typeName.Split('.').Last();
+        return type switch
+        {
+            "Head" => ["Equipment.Head"],
+            "Body" => ["Equipment.Body"],
+            "Hands" => ["Equipment.Hands"],
+            "Legs" => ["Equipment.Legs"],
+            "Feet" => ["Equipment.Feet"],
+            "Ears" => ["Equipment.Ears"],
+            "Neck" => ["Equipment.Neck"],
+            "Wrists" => ["Equipment.Wrists"],
+            "Finger" => ["Equipment.RFinger", "Equipment.LFinger"],
+            "Glasses" => ["Bonus.Glasses"],
+            "Fists" or "Sword" or "Axe" or "Bow" or "Lance" or "StaffBlm" or "StaffWhm" or "Wand" or "Book"
+                or "Daggers" or "Broadsword" or "Gun" or "Orrery" or "Katana" or "Rapier" or "Cane" or "Scepter"
+                or "Gunblade" or "Glaives" or "Scythe" or "Nouliths" or "Saw" or "CrossPeinHammer" or "RaisingHammer"
+                or "LapidaryHammer" or "Knife" or "Needle" or "Alembic" or "Frypan" or "Pickaxe" or "Hatchet"
+                or "FishingRod" or "Brush" or "Twinfangs" or "Handaxe" or "UnknownMainhand" => ["Equipment.MainHand"],
+            "FistsOff" or "BowOff" or "DaggersOff" or "GunOff" or "OrreryOff" or "KatanaOff" or "RapierOff"
+                or "Shield" or "ClawHammer" or "File" or "Pliers" or "GrindingWheel" or "Awl" or "SpinningWheel"
+                or "Mortar" or "CulinaryKnife" or "Sledgehammer" or "GardenScythe" or "Gig" or "GlaivesOff"
+                or "Palette" or "TwinfangsOff" or "UnknownOffhand" => ["Equipment.OffHand"],
+            _ => [],
+        };
+    }
+
+    private static object? ReadRuntimeMember(object? instance, string name)
+    {
+        if (instance is JObject json)
+            return json.GetValue(name, StringComparison.OrdinalIgnoreCase);
+
+        if (instance is null)
+            return null;
+
+        var type = instance.GetType();
+        return type.GetProperty(name)?.GetValue(instance) ?? type.GetField(name)?.GetValue(instance);
+    }
+
+    private static ulong? ReadTokenUInt64(JToken? token)
+    {
+        if (token is null)
+            return null;
+
+        try
+        {
+            return token.Value<ulong>();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static ulong? TryConvertUInt64(object? value)
+    {
+        if (value is null)
+            return null;
+        if (value is JToken token)
+            return ReadTokenUInt64(token);
+
+        try
+        {
+            return Convert.ToUInt64(value, CultureInfo.InvariantCulture);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void OnFrameworkUpdate(IFramework _)
@@ -312,7 +880,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 foreach (var entry in this.getChangedItems.Invoke())
                 {
                     effectsByDirectory[entry.ModDirectory] = entry.ChangedItems
-                        .Select(changedItem => new ChangedEffect(changedItem.Key))
+                        .Select(changedItem => CreateChangedEffect(changedItem.Key, changedItem.Value))
                         .ToList();
                 }
             }
@@ -330,6 +898,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 .OrderBy(mod => mod.Name, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(mod => mod.Directory, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+            this.installedEffects = this.installedMods
+                .SelectMany(mod => mod.Effects)
+                .Select(effect => effect.Key)
+                .Where(effect => !string.IsNullOrWhiteSpace(effect))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(effect => effect, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(effect => effect, StringComparer.Ordinal)
+                .ToList();
+            if (!this.installedEffects.Contains(this.selectedEffectKey, StringComparer.OrdinalIgnoreCase))
+                this.selectedEffectKey = string.Empty;
             var affectedItemCount = this.installedMods
                 .SelectMany(mod => mod.Effects.Select(effect => effect.Key))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -440,7 +1018,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var fallbackCandidates = this.configuration.Groups
-            .Where(group => !group.UsePerModCommands && group.EnableVanillaFallbackCommand)
+            .Where(group => GetGroupMode(group) == GroupMode.Emote && group.EnableVanillaFallbackCommand)
             .Select(group => (Group: group, GameCommand: NormalizeCommand(group.GameCommand)))
             .Where(candidate => candidate.GameCommand.Length > 0)
             .ToArray();
@@ -549,7 +1127,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.SaveConfiguration();
             this.activeCollectionName = collection.EffectiveCollection.Name;
             this.SetAction($"Switched to {target.ModName} in {group.Name}.");
-            this.RunGameCommandAfterSwitch(GetPostSwitchCommand(group, target), player, changed);
+            this.RunGameCommandAfterSwitch(GetPostSwitchCommand(group, target), player, changed, target.GlamourerDesignId);
         }
         catch (Exception ex)
         {
@@ -873,37 +1451,73 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return true;
     }
 
-    private void RunGameCommandAfterSwitch(string command, Dalamud.Game.ClientState.Objects.Types.IGameObject player, bool redrawNeeded)
+    private void RunGameCommandAfterSwitch(
+        string command,
+        Dalamud.Game.ClientState.Objects.Types.IGameObject player,
+        bool redrawNeeded,
+        Guid? glamourerDesignId)
     {
         command = NormalizeCommand(command);
-        if (command.Length == 0)
-        {
-            if (redrawNeeded)
-                this.RequestRedraw(player);
-            return;
-        }
-
-        if (!IsValidGameCommand(command))
+        if (command.Length > 0 && !IsValidGameCommand(command))
         {
             this.lastAction += " The optional game command is invalid; use a slash command with optional arguments.";
-            if (redrawNeeded)
-                this.RequestRedraw(player);
-            return;
+            command = string.Empty;
         }
 
         if (!redrawNeeded)
         {
-            this.ExecuteGameCommand(command);
+            this.CompletePostSwitchActions(glamourerDesignId, command, player);
+            return;
+        }
+
+        if (command.Length == 0 && glamourerDesignId is null)
+        {
+            this.RequestRedraw(player);
             return;
         }
 
         this.pendingGameCommand = command;
+        this.pendingGlamourerDesignId = glamourerDesignId;
         this.pendingRedrawActor = player.Address;
         if (!this.RequestRedraw(player))
         {
             this.pendingGameCommand = string.Empty;
+            this.pendingGlamourerDesignId = null;
             this.pendingRedrawActor = 0;
+            this.CompletePostSwitchActions(glamourerDesignId, command, player);
         }
+    }
+
+    private void CompletePostSwitchActions(
+        Guid? glamourerDesignId,
+        string command,
+        Dalamud.Game.ClientState.Objects.Types.IGameObject player)
+    {
+        if (glamourerDesignId is { } designId)
+        {
+            try
+            {
+                var result = this.applyGlamourerDesign.Invoke(designId, player.ObjectIndex, 0, ApplyFlagEx.DesignDefault);
+                if (result == GlamourerApiEc.Success)
+                {
+                    this.lastAction += $" Applied linked Glamourer design {this.GetGlamourerDesignName(designId)}.";
+                    this.log.Information("Applied linked Glamourer design {DesignId}.", designId);
+                }
+                else
+                {
+                    this.lastAction += $" The linked Glamourer design could not be applied ({result}).";
+                    this.log.Warning("Could not apply linked Glamourer design {DesignId}: {Result}.", designId, result);
+                }
+            }
+            catch (Exception ex)
+            {
+                this.lastAction += $" The linked Glamourer design could not be applied: {ex.Message}";
+                this.log.Warning(ex, "Could not apply linked Glamourer design {DesignId} after a mod switch.", designId);
+            }
+        }
+
+        if (command.Length > 0)
+            this.ExecuteGameCommand(command);
     }
 
     private bool RequestRedraw(Dalamud.Game.ClientState.Objects.Types.IGameObject player)
@@ -923,13 +1537,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void OnGameObjectRedrawn(nint actor, int _)
     {
-        if (actor != this.pendingRedrawActor || this.pendingGameCommand.Length == 0)
+        if (actor != this.pendingRedrawActor
+            || (this.pendingGameCommand.Length == 0 && this.pendingGlamourerDesignId is null))
             return;
 
         var command = this.pendingGameCommand;
+        var designId = this.pendingGlamourerDesignId;
         this.pendingGameCommand = string.Empty;
+        this.pendingGlamourerDesignId = null;
         this.pendingRedrawActor = 0;
-        this.framework.RunOnFrameworkThread(() => this.ExecuteGameCommand(command));
+        this.framework.RunOnFrameworkThread(() =>
+        {
+            if (this.objectTable.LocalPlayer is { } player)
+                this.CompletePostSwitchActions(designId, command, player);
+        });
     }
 
     private void ExecuteGameCommand(string command)
@@ -1089,6 +1710,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             ImGui.InvisibleButton("##root-drop-target", new System.Numerics.Vector2(emptySpace.X, emptySpace.Y));
             if (ImGui.IsItemClicked(ImGuiMouseButton.Left))
             {
+                this.ResetInstalledModPickerState();
                 this.selectedGroupIndex = -1;
                 this.selectedFolderName = null;
             }
@@ -1108,9 +1730,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var selectedGroup = this.selectedGroupIndex >= 0 && this.selectedGroupIndex < this.configuration.Groups.Count;
         var selectedFolder = !selectedGroup && this.selectedFolderName is not null
             && this.configuration.Folders.Contains(this.selectedFolderName, StringComparer.OrdinalIgnoreCase);
-        var cannotDeleteOnlyUnfiled = selectedFolder
-            && this.configuration.Folders.Count == 1
-            && string.Equals(this.selectedFolderName, "Unfiled", StringComparison.OrdinalIgnoreCase);
 
         var selectedGroupFolder = selectedGroup
             ? this.configuration.Groups[this.selectedGroupIndex].FolderName
@@ -1136,13 +1755,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         ImGui.SameLine();
-        var canDelete = selectedGroup || (selectedFolder && !cannotDeleteOnlyUnfiled);
+        var canDelete = selectedGroup || selectedFolder;
         var deleteTooltip = selectedGroup
             ? "Delete the selected group. Hold Ctrl+Shift while clicking to confirm."
             : selectedFolder
-                ? cannotDeleteOnlyUnfiled
-                    ? "Create or rename another folder before deleting Unfiled."
-                    : "Delete the selected folder and move its groups and child folders to its parent. Hold Ctrl+Shift while clicking to confirm."
+                ? "Delete this folder and all its subfolders and groups. Hold Ctrl+Shift while clicking to confirm."
                 : "Select a group or folder to delete it.";
         if (DrawNavigationIconButton(FontAwesomeIcon.Trash, deleteTooltip, !canDelete))
         {
@@ -1349,11 +1966,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var groupRightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
         if (clicked)
         {
-            this.selectedGroupIndex = this.selectedGroupIndex == entry.Index ? -1 : entry.Index;
+            var nextGroupIndex = this.selectedGroupIndex == entry.Index ? -1 : entry.Index;
+            if (nextGroupIndex != this.selectedGroupIndex)
+                this.ResetInstalledModPickerState();
+            this.selectedGroupIndex = nextGroupIndex;
             this.selectedFolderName = null;
         }
         else if (groupRightClicked)
         {
+            if (this.selectedGroupIndex != entry.Index)
+                this.ResetInstalledModPickerState();
             this.selectedGroupIndex = entry.Index;
             this.selectedFolderName = null;
         }
@@ -1547,6 +2169,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             FolderName = folder,
         };
         this.configuration.Groups.Add(group);
+        this.ResetInstalledModPickerState();
         this.selectedGroupIndex = this.configuration.Groups.Count - 1;
         this.selectedFolderName = null;
         this.ExpandFolderPath(folder);
@@ -1558,8 +2181,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void SelectFolder(string folderName)
     {
+        this.ResetInstalledModPickerState();
         this.selectedFolderName = folderName;
         this.selectedGroupIndex = -1;
+    }
+
+    private void ResetInstalledModPickerState()
+    {
+        this.selectedModDirectory = string.Empty;
+        this.modSearch = string.Empty;
+        this.selectedEffectKey = string.Empty;
+        this.effectSearch = string.Empty;
     }
 
     private void StartFolderRename(string folderName)
@@ -1594,41 +2226,37 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void DeleteFolder(string folderName)
     {
         var parentFolder = this.GetFolderParent(folderName);
-        var childFolders = this.GetChildFolders(folderName);
-        var fallback = parentFolder;
-        if (fallback.Length == 0)
+        var foldersToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pendingFolders = new Stack<string>();
+        pendingFolders.Push(folderName);
+        while (pendingFolders.TryPop(out var currentFolder))
         {
-            fallback = this.GetChildFolders(string.Empty)
-                .FirstOrDefault(folder => !string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase))
-                ?? childFolders.FirstOrDefault()
-                ?? string.Empty;
+            if (!foldersToDelete.Add(currentFolder))
+                continue;
+
+            foreach (var childFolder in this.GetChildFolders(currentFolder))
+                pendingFolders.Push(childFolder);
         }
 
-        if (fallback.Length == 0)
-        {
-            if (string.Equals(folderName, "Unfiled", StringComparison.OrdinalIgnoreCase))
-            {
-                this.lastAction = "Rename Unfiled or create another folder before removing it.";
-                return;
-            }
-
-            fallback = this.GetOrCreateUnfiledFolder();
-        }
-
-        foreach (var childFolder in childFolders)
-            this.SetFolderParent(childFolder, parentFolder);
-
-        foreach (var group in this.configuration.Groups.Where(group =>
-                     string.Equals(group.FolderName, folderName, StringComparison.OrdinalIgnoreCase)))
-            group.FolderName = fallback;
-
-        this.configuration.FolderParents.Remove(folderName);
-        this.configuration.Folders.RemoveAll(folder => string.Equals(folder, folderName, StringComparison.OrdinalIgnoreCase));
+        var removedGroupCount = this.configuration.Groups.RemoveAll(group => foldersToDelete.Contains(group.FolderName));
+        this.configuration.Folders.RemoveAll(foldersToDelete.Contains);
+        foreach (var parentKey in this.configuration.FolderParents.Keys.Where(foldersToDelete.Contains).ToArray())
+            this.configuration.FolderParents.Remove(parentKey);
+        foreach (var removedFolder in foldersToDelete)
+            this.foldersToExpand.Remove(removedFolder);
 
         this.SaveConfiguration();
-        this.SelectFolder(fallback);
-        this.ExpandFolderPath(fallback);
-        this.lastAction = $"Removed folder {folderName}; its groups and child folders were moved to {fallback}.";
+        this.RebuildCommandHandlers();
+        this.selectedGroupIndex = -1;
+        this.selectedFolderName = parentFolder.Length > 0
+            && !foldersToDelete.Contains(parentFolder)
+            && this.configuration.Folders.Contains(parentFolder, StringComparer.OrdinalIgnoreCase)
+                ? parentFolder
+                : null;
+        if (this.selectedFolderName is not null)
+            this.ExpandFolderPath(this.selectedFolderName);
+
+        this.lastAction = $"Deleted folder {folderName} and all nested contents ({removedGroupCount} groups, {Math.Max(0, foldersToDelete.Count - 1)} subfolders).";
     }
 
     private bool RenameFolder(string oldName, string newName)
@@ -1767,6 +2395,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var group = this.configuration.Groups[groupIndex];
         this.configuration.Groups.RemoveAt(groupIndex);
+        this.ResetInstalledModPickerState();
         if (this.configuration.Groups.Count == 0)
             this.selectedGroupIndex = -1;
         else if (this.selectedGroupIndex == groupIndex)
@@ -1808,7 +2437,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var count = this.configuration.Groups.Count(group =>
             string.Equals(group.FolderName, selectedFolder, StringComparison.OrdinalIgnoreCase));
         var childFolderCount = this.GetChildFolders(selectedFolder).Length;
-        ImGui.TextDisabled($"{count} groups · {childFolderCount} subfolders. Deleting this folder moves its groups to its parent and lifts its subfolders up.");
+        ImGui.TextDisabled($"{count} groups · {childFolderCount} subfolders. Deleting this folder removes all nested folders and groups.");
         ImGui.TextWrapped("Right-click to rename. Drag groups onto folders to file them, or drop a group in the empty navigation area to make it top-level. Drag folders onto folders to nest them.");
     }
 
@@ -1855,7 +2484,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (this.commandIssues.TryGetValue(member, out var issue))
                 ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
 
-            if (group.UsePerModCommands)
+            if (GetGroupMode(group) == GroupMode.Advanced)
             {
                 var afterSwitchCommand = member.AfterSwitchCommand;
                 ImGui.SetNextItemWidth(420);
@@ -1879,7 +2508,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 this.Activate(member);
 
             ImGui.SameLine();
-            if (ImGui.Button("Remove mod"))
+            if (this.CanLinkGlamourerDesign(member))
+            {
+                this.DrawGlamourerDesignLink(member);
+                ImGui.SameLine();
+            }
+
+            ImGui.SetCursorPosX(Math.Max(0f, ImGui.GetWindowContentRegionMax().X - ImGui.GetFrameHeight()));
+            if (DrawNavigationIconButton(FontAwesomeIcon.Trash, "Remove this mod from the group."))
             {
                 var remainsInGroup = group.Members.Any(candidate => !ReferenceEquals(candidate, member)
                     && string.Equals(candidate.ModDirectory, member.ModDirectory, StringComparison.OrdinalIgnoreCase));
@@ -1903,67 +2539,170 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.Separator();
     }
 
+    private bool CanLinkGlamourerDesign(SwitchMember _) => this.glamourerStatus == "Connected";
+
+    private void DrawGlamourerDesignLink(SwitchMember member)
+    {
+        if (ImGui.Button("Apply a Glamourer design"))
+        {
+            this.glamourerDesignSearch = string.Empty;
+            ImGui.OpenPopup("##glamourer-design-link");
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(member.GlamourerDesignId is null
+                ? "Link a design to apply it when this mod's switch command runs."
+                : $"Current link: {this.GetGlamourerDesignName(member.GlamourerDesignId.Value)}. Click to change or remove it.");
+
+        if (member.GlamourerDesignId is { } linkedId)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled(this.GetGlamourerDesignName(linkedId));
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("This design is applied after the mod switch and redraw.");
+        }
+
+        if (!ImGui.BeginPopup("##glamourer-design-link"))
+            return;
+
+        ImGui.TextDisabled("This design applies when this mod's switch command runs.");
+        ImGui.Separator();
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.IsWindowAppearing())
+            ImGui.SetKeyboardFocusHere();
+        ImGui.InputTextWithHint("##glamourer-design-search", "Search designs...", ref this.glamourerDesignSearch, 128);
+
+        var matchingDesigns = this.glamourerDesigns
+            .Where(design => this.glamourerDesignSearch.Length == 0
+                || design.Value.Contains(this.glamourerDesignSearch, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        var listHeight = Math.Clamp(matchingDesigns.Length * 24f, 72f, 280f);
+        if (ImGui.BeginChild("##glamourer-design-list", new System.Numerics.Vector2(360f, listHeight), true))
+        {
+            if (ImGui.Selectable("No design linked", member.GlamourerDesignId is null))
+            {
+                member.GlamourerDesignId = null;
+                this.SaveConfiguration();
+                ImGui.CloseCurrentPopup();
+            }
+
+            foreach (var design in matchingDesigns)
+            {
+                ImGui.PushID(design.Key.ToString());
+                var isSelected = member.GlamourerDesignId == design.Key;
+                if (ImGui.Selectable(FormatGlamourerDesignLabel(design), isSelected))
+                {
+                    member.GlamourerDesignId = design.Key;
+                    this.SaveConfiguration();
+                    ImGui.CloseCurrentPopup();
+                }
+
+                if (isSelected)
+                    ImGui.SetItemDefaultFocus();
+                ImGui.PopID();
+            }
+
+            if (matchingDesigns.Length == 0)
+                ImGui.TextDisabled("No matching designs.");
+        }
+        ImGui.EndChild();
+        ImGui.EndPopup();
+    }
+
+    private static string FormatGlamourerDesignLabel(KeyValuePair<Guid, string> design)
+        => $"{design.Value} ({design.Key.ToString()[..8]})";
+
     private void DrawGroupGameCommand(SwitchGroup group)
     {
         ImGui.BeginChild("##group-game-command-panel", new System.Numerics.Vector2(-1, 176f), true, ImGuiWindowFlags.None);
-        ImGui.TextUnformatted(group.UsePerModCommands ? "Per-mod in-game commands" : "Global in-game command");
-
-        if (!group.UsePerModCommands)
+        var mode = GetGroupMode(group);
+        ImGui.TextUnformatted("Group mode");
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(190f);
+        if (ImGui.BeginCombo("##group-mode", GetGroupModeLabel(mode)))
         {
-            var command = group.GameCommand;
-            ImGui.SetNextItemWidth(-1);
-            if (ImGui.InputTextWithHint("##group-game-command", "e.g. /hum", ref command, 64))
+            foreach (var availableMode in Enum.GetValues<GroupMode>())
             {
-                group.GameCommand = command;
-                this.SaveConfiguration();
+                var selected = mode == availableMode;
+                if (ImGui.Selectable(GetGroupModeLabel(availableMode), selected))
+                    this.SetGroupMode(group, availableMode);
+
+                if (selected)
+                    ImGui.SetItemDefaultFocus();
             }
 
-            if (ImGui.IsItemDeactivatedAfterEdit())
-            {
-                group.GameCommand = NormalizeCommand(group.GameCommand);
-                this.SaveConfiguration();
-                this.RebuildCommandHandlers();
-            }
-
-            if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments, e.g. /hum.");
-            else
-                ImGui.TextDisabled("Runs after each switch command in this group.");
-
-            if (this.groupCommandIssues.TryGetValue(group, out var issue))
-                ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
-
-            var enableVanillaFallback = group.EnableVanillaFallbackCommand;
-            if (ImGui.Checkbox("Use vanilla emote upon typing this command", ref enableVanillaFallback))
-            {
-                group.EnableVanillaFallbackCommand = enableVanillaFallback;
-                this.SaveConfiguration();
-                this.RebuildCommandHandlers();
-            }
-
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Typing this command disables every mod in the group, redraws if needed, then runs the vanilla emote.");
-        }
-        else
-        {
-            ImGui.TextWrapped("Each mod can run a different command after its switch command.");
-            ImGui.TextDisabled("Examples:");
-            ImGui.TextWrapped("Gear: /glamour apply Design Name | <me>");
-            ImGui.TextWrapped("Mount: /mount \"mount name\"");
-            ImGui.TextDisabled("Enter the command below that mod's switch command.");
+            ImGui.EndCombo();
         }
 
-        ImGui.SetCursorPosY(ImGui.GetWindowHeight() - 34f);
-        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - 205f));
-        var usePerModCommands = group.UsePerModCommands;
-        if (ImGui.Checkbox("Use per-mod commands", ref usePerModCommands))
+        switch (mode)
         {
-            group.UsePerModCommands = usePerModCommands;
+            case GroupMode.Emote:
+                ImGui.TextDisabled("One optional command runs after every mod switch; leave blank for switch-only behavior.");
+                this.DrawSharedCommandSettings(group);
+                break;
+            case GroupMode.Advanced:
+                ImGui.TextDisabled("Set an optional follow-up command for each mod.");
+                ImGui.TextDisabled("Useful for gear, makeup and mount mods.");
+                ImGui.TextWrapped("Leave a command blank for switch-only behavior. Examples: /mount \"mount name\" or /glamour apply Outfit | <me>.");
+                break;
+        }
+
+        ImGui.EndChild();
+    }
+
+    private void SetGroupMode(SwitchGroup group, GroupMode mode)
+    {
+        group.Mode = mode.ToString();
+        group.UsePerModCommands = mode == GroupMode.Advanced;
+        this.SaveConfiguration();
+        this.RebuildCommandHandlers();
+    }
+
+    private static GroupMode GetGroupMode(SwitchGroup group)
+        => Enum.TryParse<GroupMode>(group.Mode, true, out var mode) ? mode : GroupMode.Emote;
+
+    private static string GetGroupModeLabel(GroupMode mode)
+        => mode switch
+        {
+            GroupMode.Emote => "Shared command",
+            _ => "Per-mod commands (Advanced)",
+        };
+
+    private void DrawSharedCommandSettings(SwitchGroup group)
+    {
+        var command = group.GameCommand;
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.InputTextWithHint("##group-game-command", "Shared follow-up command...", ref command, 64))
+        {
+            group.GameCommand = command;
+            this.SaveConfiguration();
+        }
+
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            group.GameCommand = NormalizeCommand(group.GameCommand);
             this.SaveConfiguration();
             this.RebuildCommandHandlers();
         }
 
-        ImGui.EndChild();
+        if (group.GameCommand.Length > 0 && !IsValidCommand(NormalizeCommand(group.GameCommand)))
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.35f, 0.35f, 1f), "Use one slash command without arguments.");
+        else
+            ImGui.TextDisabled("Runs after each mod switch in this group.");
+
+        if (this.groupCommandIssues.TryGetValue(group, out var issue))
+            ImGui.TextColored(new System.Numerics.Vector4(1f, 0.65f, 0.2f, 1f), issue);
+
+        var enableVanillaFallback = group.EnableVanillaFallbackCommand;
+        if (ImGui.Checkbox("Use vanilla emote upon typing this command", ref enableVanillaFallback))
+        {
+            group.EnableVanillaFallbackCommand = enableVanillaFallback;
+            this.SaveConfiguration();
+            this.RebuildCommandHandlers();
+        }
+
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Typing this command disables every mod in the group, redraws if needed, then runs the vanilla emote.");
     }
 
     private void DrawInstalledModPicker(SwitchGroup group)
@@ -1971,16 +2710,30 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var availableMods = this.installedMods
             .Where(mod => !group.Members.Any(member => string.Equals(member.ModDirectory, mod.Directory, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
+        var alreadyImportedDirectories = group.Members
+            .Select(member => member.ModDirectory)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        InstalledMod[] modsAffectingSelectedItem = this.selectedEffectKey.Length == 0
+            ? []
+            : this.installedMods
+                .Where(mod => mod.Effects.Any(effect => string.Equals(effect.Key, this.selectedEffectKey, StringComparison.OrdinalIgnoreCase)))
+                .ToArray();
+        var modsToImport = modsAffectingSelectedItem
+            .Where(mod => !alreadyImportedDirectories.Contains(mod.Directory))
+            .ToArray();
         var selectedBeforeSearch = availableMods.FirstOrDefault(mod =>
             string.Equals(mod.Directory, this.selectedModDirectory, StringComparison.OrdinalIgnoreCase));
         var preview = selectedBeforeSearch is null
             ? "Search mod by mod name or effected item"
             : selectedBeforeSearch.Name;
 
-        ImGui.SetNextItemWidth(500);
+        var pickerRowWidth = ImGui.GetContentRegionAvail().X;
+        var pickerWidth = Math.Clamp(pickerRowWidth * 0.3f, 190f, 380f);
+        var pickerPopupMinWidth = Math.Max(280f, pickerWidth);
+        ImGui.SetNextItemWidth(pickerWidth);
         ImGui.SetNextWindowSizeConstraints(
-            new System.Numerics.Vector2(420, 0),
-            new System.Numerics.Vector2(600, float.MaxValue));
+            new System.Numerics.Vector2(pickerPopupMinWidth, 0),
+            new System.Numerics.Vector2(700, 480f));
         if (ImGui.BeginCombo("##mod-picker", preview))
         {
             ImGui.SetNextItemWidth(-1);
@@ -2042,8 +2795,77 @@ public sealed unsafe class Plugin : IDalamudPlugin
             this.RebuildCommandHandlers();
         }
 
+        var selectedEffect = this.installedEffects.FirstOrDefault(effect =>
+            string.Equals(effect, this.selectedEffectKey, StringComparison.OrdinalIgnoreCase));
+        var effectPreview = selectedEffect ?? "Select effected item";
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(pickerWidth);
+        ImGui.SetNextWindowSizeConstraints(
+            new System.Numerics.Vector2(pickerPopupMinWidth, 0),
+            new System.Numerics.Vector2(700, 480f));
+        ImGui.BeginDisabled(this.installedEffects.Count == 0);
+        if (ImGui.BeginCombo("##effect-picker", effectPreview))
+        {
+            ImGui.SetNextItemWidth(-1);
+            if (ImGui.IsWindowAppearing())
+                ImGui.SetKeyboardFocusHere();
+            ImGui.InputTextWithHint("##effect-search", "Search effected items...", ref this.effectSearch, 128);
+
+            var effectSearch = this.effectSearch.Trim();
+            var matchingEffects = this.installedEffects
+                .Where(effect => effectSearch.Length == 0 || effect.Contains(effectSearch, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (matchingEffects.Length == 0)
+                ImGui.TextDisabled("No installed mods affect a matching item.");
+
+            foreach (var effect in matchingEffects)
+            {
+                if (ImGui.Selectable(effect,
+                        string.Equals(this.selectedEffectKey, effect, StringComparison.OrdinalIgnoreCase)))
+                    this.selectedEffectKey = effect;
+            }
+
+            ImGui.EndCombo();
+        }
+        ImGui.EndDisabled();
+
+        ImGui.SameLine();
+        var canImportMods = selectedEffect is not null && modsToImport.Length > 0;
+        ImGui.BeginDisabled(!canImportMods);
+        var importAll = ImGui.Button("Import all");
+        ImGui.EndDisabled();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            var tooltip = selectedEffect is null
+                ? "Select an effected item first."
+                : canImportMods
+                    ? $"Import {modsToImport.Length} mod(s) affecting {selectedEffect}. Mods already in this group will be skipped."
+                    : "All installed mods affecting this item are already in this group.";
+            ImGui.SetTooltip(tooltip);
+        }
+
+        if (importAll && selectedEffect is not null)
+        {
+            foreach (var mod in modsToImport)
+            {
+                group.Members.Add(new SwitchMember
+                {
+                    ModDirectory = mod.Directory,
+                    ModName = mod.Name,
+                    Command = string.Empty,
+                });
+            }
+
+            var skippedCount = modsAffectingSelectedItem.Length - modsToImport.Length;
+            this.SaveConfiguration();
+            this.RebuildCommandHandlers();
+            this.SetAction($"Imported {modsToImport.Length} mod(s) affecting {selectedEffect} into {group.Name}; skipped {skippedCount} already in the group.");
+        }
+
         if (availableMods.Length == 0)
             ImGui.TextDisabled("All installed mods are already in this group.");
+        else if (this.installedEffects.Count == 0)
+            ImGui.TextDisabled("Penumbra did not return changed-item data; import by effected item is unavailable.");
     }
 
     private void SaveConfiguration()
@@ -2059,7 +2881,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private static string GetPostSwitchCommand(SwitchGroup group, SwitchMember member)
-        => group.UsePerModCommands ? member.AfterSwitchCommand : group.GameCommand;
+        => GetGroupMode(group) switch
+        {
+            GroupMode.Emote => group.GameCommand,
+            GroupMode.Advanced => member.AfterSwitchCommand,
+            _ => string.Empty,
+        };
 
     private static bool IsValidCommand(string command)
     {
@@ -2091,7 +2918,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private sealed record InstalledMod(string Directory, string Name, List<ChangedEffect> Effects);
 
-    private sealed record ChangedEffect(string Key);
+    private sealed record ChangedEffect(string Key, string[] GlamourerSlots, ulong? GlamourerItemId);
 
     private sealed record SwitchState(
         SwitchMember Member,

@@ -1,57 +1,63 @@
 # Mod Command Switcher
 
-Mod Command Switcher is a Dalamud companion plugin for Penumbra. It lets you assign slash commands to groups of installed mods, then optionally run a game or plugin command after switching.
+Mod Command Switcher is a Dalamud companion plugin for Penumbra. It lets you organize installed mods into switch groups and activate each group member with your own slash command.
 
-## How It Works
+## How it works
 
-Suppose two animation mods both replace `/hum`. Add both to a group, assign `/mod1` and `/mod2` as their switch commands, and set `/hum` as the group's shared follow-up command.
+Add related mods to a group and give each member a switch command. When you run one, the plugin enables that member and disables the other members in the same group. It changes only their enabled states in the collection Penumbra resolves for your character; priorities and option selections are preserved. A character redraw is requested when needed.
 
-When you type `/mod1`, Mod Command Switcher:
+Groups are configured manually. Mod Command Switcher does not detect conflicts, and it disables every other mod in the selected group even if those mods do not actually conflict. Mods in other groups are unaffected.
 
-1. Enables the selected mod and disables every other mod in that group.
-2. Changes only those mods' enabled states in the collection Penumbra resolves for your current character. Priorities and option selections are left alone.
-3. Requests a character redraw if the change requires one.
-4. Runs the configured group-wide or per-mod follow-up command, if one is set.
+## Command modes
 
-You can also give each mod its own follow-up command. For example, a per-mod command can ask Glamourer to apply a design or run a mount command. These actions must be configured by the user; the plugin does not infer what a mod changes or which command it needs.
+Each group uses one of two modes:
 
-Groups are created and maintained manually. Mod Command Switcher does not detect Penumbra conflicts. It disables every other mod you add to the same group, whether or not those mods actually conflict. Mods in other groups are unaffected.
+- **Shared command** runs the same optional follow-up command after every switch in the group. For example, animation replacements for `/hum` can each have their own switch command and share `/hum` as the follow-up. Leave the field blank to only switch mods.
+- **Per-mod commands (Advanced)** lets each mod have its own optional follow-up command. Leave a mod's field blank to only switch it. Examples include `/mount "mount name"` or `/glamour apply Outfit | <me>`.
 
-## Vanilla Emote Option
+In Shared command mode, you can enable **Use vanilla emote upon typing this command**. When enabled, typing the shared command disables all mods in that group, redraws if needed, and runs the command as a vanilla emote. When disabled, vanilla commands use whichever grouped mods are currently enabled.
 
-In group-wide command mode, you can enable **Use vanilla emote upon typing this command**. When enabled, typing the group's configured command directly disables every mod in that group, redraws if needed, and then runs the command as a game command. When the option is off, vanilla commands use the mods that are currently enabled.
+## Glamourer designs
+
+When Glamourer is available, you can link a design to a group member. Running that member's switch command applies the linked design after the mod switch and any necessary redraw. Applying a design directly in Glamourer does not switch Mod Command Switcher group members.
 
 ## Features
 
-- **Custom switch commands:** Give each group member its own slash command, such as `/mod1` and `/mod2`.
-- **Custom emote aliases, even if there are no conflicting mods:** Put an emote mod in its own group, assign a memorable switch command such as `/spank`, and configure the original emote such as `/highfive` as its follow-up. The alias switches on the mod and then runs the emote, making a long or unrelated command easier to use or better suited to the mod.
-- **Group-wide or per-mod follow-up commands:** Run one command after every switch in a group, or configure a different command for each mod.
-- **Exclusive group switching:** Switching to one mod disables the other mods in that group; priorities and options are preserved.
-- **Glamourer and mount commands:** Configure a per-mod follow-up command to apply a Glamourer design or run a mount command.
-- **Makeup and other appearance mods:** Switch between installed appearance mods using your own commands.
-- **Optional vanilla emote behavior:** Use the group-wide command option to disable that group's mods before running its configured game command.
+- Assign custom switch commands, including memorable aliases for emotes, even when a mod has no conflicts.
+- Choose a shared follow-up command or optional per-mod follow-up commands.
+- Link Glamourer designs to mod switch commands.
+- Organize groups in nested folders. Rename, search, and drag groups and folders in the navigation tree.
+- Find installed mods by mod name or affected item, then import all mods affecting a selected item. Already-added mods are skipped.
+- Switch between makeup and other appearance mods using manually configured groups.
 
-## Penumbra Integration
+## Penumbra integration
 
 Mod Command Switcher uses Penumbra's public IPC API to change mod enabled states in the collection resolved for your logged-in character. It does not modify mod files, priorities, or option selections, and it does not create groups inside Penumbra.
 
-Enabled states are saved in Penumbra. Unloading or uninstalling Mod Command Switcher does not restore earlier enabled states or remove your mods; you can continue managing them in Penumbra.
+Enabled states are saved in Penumbra. Unloading or uninstalling Mod Command Switcher does not restore previous enabled states or remove mods; you can continue managing them in Penumbra.
 
-## Getting Started
+## Getting started
 
-Open the plugin window with `/modswitch`, create a group, add installed mods, and assign switch commands. Then optionally configure a shared group command or per-mod follow-up commands.
+1. Open the plugin with `/modswitch`.
+2. Create a group and add installed mods.
+3. Assign a switch command to each mod.
+4. Choose Shared command or Per-mod commands (Advanced), then configure any follow-up commands or Glamourer links you need.
 
-## Install for Local Testing
+## Install for local testing
 
 1. Build `ModCommandSwitcher.csproj` in Release mode.
 2. Add this project's `DevPlugin` folder to Dalamud's Dev Plugin Locations.
 3. Scan Dev Plugins, then enable **Mod Command Switcher**.
 4. Open the plugin with `/modswitch`.
 
-The build stages the plugin DLL, manifest, dependency manifest, and required runtime dependencies into `DevPlugin`.
+The build stages the plugin DLL, manifest, dependency manifest, and runtime dependencies into `DevPlugin`.
 
-## Install from the Custom Plugin Repository
+## Install from the custom plugin repository
 
 Add `https://raw.githubusercontent.com/Ruthless2kxx/ModCommandSwitcher/main/repo.json` to Dalamud's custom plugin repositories in `/xlsettings`, then find **Mod Command Switcher** in `/xlplugins` and install it. This community repository is not part of Dalamud's official plugin repository.
 
-The switch behavior is adapted from Penumbra's custom mod command service. This derived project is distributed under the GNU Affero General Public License v3.0; see `LICENSE`. Penumbra.Api is used only through its public IPC subscribers.
+The switch behavior is adapted from Penumbra's custom mod command service. This derived project is distributed under the GNU Affero General Public License v3.0; see `LICENSE`. Penumbra.Api is used through its public IPC subscribers.
+
+## Support
+
+If Mod Command Switcher is useful to you, you can [support its development on Ko-fi](https://ko-fi.com/ruthless2kxx).

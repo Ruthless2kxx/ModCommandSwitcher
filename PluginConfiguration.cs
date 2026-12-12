@@ -6,7 +6,10 @@ namespace ModCommandSwitcher;
 
 public sealed class PluginConfiguration : IPluginConfiguration
 {
-    public int Version { get; set; } = 12;
+    public int Version { get; set; } = 17;
+
+    // Hidden opt-in for the legacy behavior that switches Penumbra mods when a Glamourer design is applied.
+    public bool EnableGlamourerToModSwitching { get; set; }
 
     public List<string> Folders { get; set; } = [];
 
@@ -23,6 +26,12 @@ public sealed class SwitchGroup
 
     public string GameCommand { get; set; } = string.Empty;
 
+    public string Mode { get; set; } = "Emote";
+
+    // Temporary group behavior selector retained only to migrate v14 dev configurations.
+    public string SwitchBehavior { get; set; } = string.Empty;
+
+    // Retained for configuration migration and synchronized with Mode.
     public bool UsePerModCommands { get; set; }
 
     public bool EnableVanillaFallbackCommand { get; set; }
@@ -46,6 +55,8 @@ public sealed class SwitchMember
     public string Command { get; set; } = string.Empty;
 
     public string AfterSwitchCommand { get; set; } = string.Empty;
+
+    public Guid? GlamourerDesignId { get; set; }
 
     // Kept so version 3 configurations can migrate this value to the containing group.
     public string GameCommand { get; set; } = string.Empty;
