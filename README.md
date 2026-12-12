@@ -8,14 +8,17 @@ Add related mods to a group and give each member a switch command. When you run 
 
 Groups are configured manually. Mod Command Switcher does not detect conflicts, and it disables every other mod in the selected group even if those mods do not actually conflict. Mods in other groups are unaffected.
 
-## Command modes
+## Group targets and commands
 
-Each group uses one of two modes:
+Choose a group's affected item from the searchable target list. Effects reported for mods already in the group appear first; other specific installed effects remain available. Broad VFX, sound, and animation entries are hidden. **Import all** adds installed mods affecting the exact target and skips mods already in the group. You can also add a mod manually.
 
-- **Shared command** runs the same optional follow-up command after every switch in the group. For example, animation replacements for `/hum` can each have their own switch command and share `/hum` as the follow-up. Leave the field blank to only switch mods.
-- **Per-mod commands (Advanced)** lets each mod have its own optional follow-up command. Leave a mod's field blank to only switch it. Examples include `/mount "mount name"` or `/glamour apply Outfit | <me>`.
+The target assigns the group's command behavior automatically:
 
-In Shared command mode, you can enable **Use vanilla emote upon typing this command**. When enabled, typing the shared command disables all mods in that group, redraws if needed, and runs the command as a vanilla emote. When disabled, vanilla commands use whichever grouped mods are currently enabled.
+- **Emote:** The target picker shows the emote's native slash command. New groups automatically play the selected emote after a switch; you can turn that off. Vanilla fallback is optional and off by default. When enabled, typing the native emote command disables the group's mods before playing the vanilla emote.
+- **Mount:** A checkbox controls whether the generated `/mount "Name"` command runs after a switch. It is enabled by default.
+- **Other targets:** Each mod can have its own optional in-game command. Leave it blank to only switch the mod. For gear, a command can apply its matching Glamourer design, for example `/glamour apply Outfit | <me>`.
+
+Every mod keeps its own switch command, regardless of target type.
 
 ## Glamourer designs
 
@@ -23,11 +26,13 @@ When Glamourer is available, you can link a design to a group member. Running th
 
 ## Features
 
-- Assign custom switch commands, including memorable aliases for emotes, even when a mod has no conflicts.
-- Choose a shared follow-up command or optional per-mod follow-up commands.
+- Assign custom switch commands, including memorable aliases for emotes.
+- Import mods that affect the selected group target or add them manually.
+- Automatically play the selected emote, or use its native command for vanilla fallback.
+- Optionally run the selected mount's summon command after switching.
+- Use optional per-mod follow-up commands for other effect types.
 - Link Glamourer designs to mod switch commands.
-- Organize groups in nested folders. Rename, search, and drag groups and folders in the navigation tree.
-- Find installed mods by mod name or affected item, then import all mods affecting a selected item. Already-added mods are skipped.
+- Groups start at the top level; folders are optional. Create nested folders and organize them with drag and drop.
 - Switch between makeup and other appearance mods using manually configured groups.
 
 ## Penumbra integration
@@ -40,8 +45,8 @@ Enabled states are saved in Penumbra. Unloading or uninstalling Mod Command Swit
 
 1. Open the plugin with `/modswitch`.
 2. Create a group and add installed mods.
-3. Assign a switch command to each mod.
-4. Choose Shared command or Per-mod commands (Advanced), then configure any follow-up commands or Glamourer links you need.
+3. Choose the group's affected item, then import matching mods or add them manually.
+4. Assign a switch command to each mod and configure any target-specific options or Glamourer links.
 
 ## Install for local testing
 

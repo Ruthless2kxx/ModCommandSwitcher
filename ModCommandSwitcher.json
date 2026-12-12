@@ -3,6 +3,6 @@
   "Author": "Ruthless2kxx",
   "Name": "Mod Command Switcher",
   "Punchline": "Switch Penumbra mods with your own commands.",
-  "Description": "Group Penumbra mods, switch members with custom slash commands, run shared or per-mod follow-up commands, and apply linked Glamourer designs when switching. Open with /modswitch.",
+  "Description": "Group Penumbra mods by affected item and switch members with custom slash commands. Emote targets can play their native emote, mount targets can summon the selected mount, and other targets support optional per-mod commands and linked Glamourer designs. Open with /modswitch.",
   "Tags": ["penumbra", "mods", "commands", "switch"]
 }
