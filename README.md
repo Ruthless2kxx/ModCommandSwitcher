@@ -2,6 +2,12 @@
 
 Mod Command Switcher is a Dalamud companion plugin for Penumbra. It lets you organize installed mods into switch groups and activate each group member with your own slash command.
 
+## Languages
+
+The interface automatically uses English, French, or German based on the FFXIV client language. Other client languages use the English interface. Mod names, group names, and commands you enter remain unchanged.
+
+Where Penumbra identifies an affected game item or emote by ID, the target is saved by ID so it can be matched across languages. Other targets retain their original names. Existing targets are migrated when they can be identified unambiguously.
+
 ## How it works
 
 Add related mods to a group and give each member a switch command. By default, running one enables that member and disables the other members in the same group. It changes only their enabled states in the collection Penumbra resolves for your character; priorities and option selections are preserved. A character redraw is requested when needed.
@@ -20,7 +26,7 @@ The target assigns the group's command behavior automatically:
 
 Every mod keeps its own switch command, regardless of target type.
 
-Groups can instead use **Independent commands**. This hides the affected-item picker and makes each command affect only its assigned mod; other group members stay as they are. This mode does not handle conflicts. In this mode, each mod can have an optional in-game command that runs when enabled. Mods affecting customisation can also have a per-mod **Toggle on/off** checkbox.
+Groups can instead use **Independent commands**. This hides the affected-item picker and makes each command affect only its assigned mod; other group members stay as they are. This mode does not handle conflicts. In this mode, each mod can have an optional in-game command that runs when enabled. Mods affecting customisation or sound/voice can also have a per-mod **Toggle on/off** checkbox.
 
 Independent-command groups can also contain command-only shortcuts. Give a shortcut its own alias, such as `/sing`, and set the command it should run, such as `/glamour apply Outfit | <me>`. These shortcuts run game or plugin commands without changing any mods.
 
@@ -35,7 +41,7 @@ When Glamourer is available, you can link a design to a group member. Running th
 - Automatically play the selected emote, or use its native command for vanilla fallback.
 - Optionally run the selected mount's summon command after switching.
 - Use optional per-mod follow-up commands for other effect types.
-- Use **Independent commands** for groups whose mods should remain enabled separately; optionally toggle customisation mods on and off individually.
+- Use **Independent commands** for groups whose mods should remain enabled separately; optionally toggle customisation and sound/voice mods on and off individually.
 - Add command-only shortcuts in Independent-command groups to run longer game or plugin commands without switching mods.
 - Link Glamourer designs to mod switch commands.
 - Groups start at the top level; folders are optional. Create nested folders and organize them with drag and drop.

@@ -6,7 +6,7 @@ namespace ModCommandSwitcher;
 
 public sealed class PluginConfiguration : IPluginConfiguration
 {
-    public int Version { get; set; } = 19;
+    public int Version { get; set; } = 20;
 
     // Hidden opt-in for the legacy behavior that switches Penumbra mods when a Glamourer design is applied.
     public bool EnableGlamourerToModSwitching { get; set; }
@@ -29,6 +29,9 @@ public sealed class SwitchGroup
     public string Mode { get; set; } = "Emote";
 
     public string SelectedEffectKey { get; set; } = string.Empty;
+
+    // Stable game ID when Penumbra identifies the affected item or emote.
+    public string SelectedEffectId { get; set; } = string.Empty;
 
     public bool IndependentCommands { get; set; }
 
